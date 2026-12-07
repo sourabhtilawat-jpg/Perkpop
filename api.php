@@ -1,0 +1,380 @@
+<?php
+// PerkPop API. All data lives outside the web root; no passwords or keys are stored in this file.
+declare(strict_types=1);
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Headers: Content-Type, X-Token');
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+header('X-Content-Type-Options: nosniff');
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') { http_response_code(204); exit; }
+
+const SETUP_HASH = '3daf2d6244dc8edb410ecc9ade1d231d651763dff5d2c8749b689fb9f432eac7';
+const PERMS = ['create', 'publish', 'edit', 'del', 'claims', 'ads'];
+const PLATFORMS = ['Amazon', 'Flipkart', 'Myntra', 'Meesho', 'Ajio', 'Nykaa', 'Tata CLiQ', 'JioMart', 'Brand Store'];
+
+function out($d, int $code = 200): void {
+    http_response_code($code);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    echo json_encode($d, JSON_UNESCAPED_UNICODE);
+    exit;
+}
+function fail(string $m, int $code = 400): void { out(['error' => $m], $code); }
+
+function data_dir(): string {
+    $root = rtrim($_SERVER['DOCUMENT_ROOT'] ?: __DIR__, '/');
+    $d = getenv('PERKPOP_DATA') ?: dirname($root) . '/perkpop_data';
+    if (!is_dir($d . '/uploads') && !@mkdir($d . '/uploads', 0700, true)) fail('Server storage is not writable', 500);
+    return $d;
+}
+
+function db(): PDO {
+    static $p = null;
+    if ($p) return $p;
+    $p = new PDO('sqlite:' . data_dir() . '/perkpop.sqlite', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+    $p->exec('PRAGMA busy_timeout=5000');
+    $p->exec("
+    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, login TEXT UNIQUE, pass TEXT, role TEXT DEFAULT 'user', perms TEXT DEFAULT '[]', refcode TEXT UNIQUE, referred_by INTEGER, referral_paid INTEGER DEFAULT 0, created INTEGER);
+    CREATE TABLE IF NOT EXISTS sessions(thash TEXT PRIMARY KEY, user_id INTEGER, exp INTEGER);
+    CREATE TABLE IF NOT EXISTS attempts(k TEXT, t INTEGER);
+    CREATE TABLE IF NOT EXISTS deals(id INTEGER PRIMARY KEY, title TEXT, platform TEXT, category TEXT, mrp INTEGER, price INTEGER, url TEXT, image TEXT, refund INTEGER, flash INTEGER, return_days INTEGER, status TEXT, created_by INTEGER, created INTEGER);
+    CREATE TABLE IF NOT EXISTS ads(id INTEGER PRIMARY KEY, brand TEXT, text TEXT, url TEXT, category TEXT, contact TEXT, status TEXT, created INTEGER);
+    CREATE TABLE IF NOT EXISTS campaigns(id INTEGER PRIMARY KEY, brand TEXT, title TEXT, pay TEXT, active INTEGER DEFAULT 1, created INTEGER);
+    CREATE TABLE IF NOT EXISTS applications(id INTEGER PRIMARY KEY, campaign_id INTEGER, user_id INTEGER, handle TEXT, status TEXT DEFAULT 'applied', created INTEGER, UNIQUE(campaign_id,user_id));
+    CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, user_id INTEGER, deal_id INTEGER, title TEXT, platform TEXT, paid INTEGER, amount INTEGER, refund INTEGER, order_ref TEXT, order_shot TEXT, delivery_shot TEXT, delivered_on TEXT, return_days INTEGER, upi TEXT, status TEXT, note TEXT, coins INTEGER DEFAULT 0, utr TEXT, created INTEGER);
+    CREATE UNIQUE INDEX IF NOT EXISTS uniq_order ON orders(platform, order_ref) WHERE status <> 'rejected';
+    CREATE TABLE IF NOT EXISTS redemptions(id INTEGER PRIMARY KEY, user_id INTEGER, coins INTEGER, upi TEXT, status TEXT, utr TEXT, created INTEGER);
+    CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, user_id INTEGER, n INTEGER, why TEXT, created INTEGER);
+    CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, user_id INTEGER, what TEXT, created INTEGER);
+    ");
+    return $p;
+}
+function q(string $sql, array $a = []): PDOStatement { $s = db()->prepare($sql); $s->execute($a); return $s; }
+function row(string $sql, array $a = []) { return q($sql, $a)->fetch() ?: null; }
+function rows(string $sql, array $a = []): array { return q($sql, $a)->fetchAll(); }
+function val(string $sql, array $a = []) { return q($sql, $a)->fetchColumn(); }
+
+$in = [];
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    $raw = file_get_contents('php://input', false, null, 0, 6000000);
+    $in = json_decode($raw ?: '[]', true);
+    if (!is_array($in)) fail('Bad request');
+}
+function str(string $k, int $max = 120, bool $required = true): string {
+    global $in;
+    $v = isset($in[$k]) && is_scalar($in[$k]) ? trim((string)$in[$k]) : '';
+    if ($required && $v === '') fail('Please fill in: ' . str_replace('_', ' ', $k));
+    if (strlen($v) > $max) fail('Too long: ' . str_replace('_', ' ', $k));
+    return $v;
+}
+function num(string $k): int { global $in; return isset($in[$k]) && is_numeric($in[$k]) ? (int)round((float)$in[$k]) : 0; }
+function link_url(string $k, bool $required): string {
+    $u = str($k, 1000, $required);
+    if ($u !== '' && !preg_match('~^https?://[^\s"<>]+$~i', $u)) fail('Link must start with http:// or https://');
+    return $u;
+}
+function upi(): string {
+    $u = str('upi', 80);
+    if (!preg_match('/^[A-Za-z0-9.\-_]{2,}@[A-Za-z][A-Za-z0-9]+$/', $u)) fail('Enter a valid UPI ID');
+    return $u;
+}
+function save_image(string $k, string $prefix, bool $required): string {
+    global $in;
+    $v = $in[$k] ?? '';
+    if (!is_string($v) || $v === '') { if ($required) fail('Please add the image: ' . str_replace('_', ' ', $k)); return ''; }
+    if (!preg_match('~^data:image/jpeg;base64,~', $v)) fail('Image must be a photo or screenshot');
+    $bin = base64_decode(substr($v, strpos($v, ',') + 1), true);
+    if ($bin === false || strlen($bin) > 2000000) fail('Image is too large');
+    $info = @getimagesizefromstring($bin);
+    if (!$info || $info[2] !== IMAGETYPE_JPEG) fail('Invalid image');
+    $name = $prefix . bin2hex(random_bytes(16)) . '.jpg';
+    if (file_put_contents(data_dir() . '/uploads/' . $name, $bin) === false) fail('Could not save image', 500);
+    return $name;
+}
+
+function me(bool $required = true): ?array {
+    $t = $_SERVER['HTTP_X_TOKEN'] ?? '';
+    $u = $t ? row('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.thash=? AND s.exp>?', [hash('sha256', $t), time()]) : null;
+    if (!$u && $required) fail('Please log in again', 401);
+    return $u;
+}
+function can(array $u, string $p): bool { return $u['role'] === 'owner' || ($u['role'] === 'staff' && in_array($p, json_decode($u['perms'], true) ?: [], true)); }
+function need(string $p): array { $u = me(); if (!can($u, $p)) fail('You do not have this right', 403); return $u; }
+function owner(): array { $u = me(); if ($u['role'] !== 'owner') fail('Only the owner can do this', 403); return $u; }
+function audit(array $u, string $what): void { q('INSERT INTO log(user_id,what,created) VALUES(?,?,?)', [$u['id'], $what, time()]); }
+function coins(int $uid): int { return (int)val('SELECT COALESCE(SUM(n),0) FROM ledger WHERE user_id=?', [$uid]); }
+function credit(int $uid, int $n, string $why): void { if ($n) q('INSERT INTO ledger(user_id,n,why,created) VALUES(?,?,?,?)', [$uid, $n, $why, time()]); }
+function public_user(array $u): array {
+    return ['id' => (int)$u['id'], 'name' => $u['name'], 'login' => $u['login'], 'role' => $u['role'],
+        'perms' => $u['role'] === 'owner' ? PERMS : (json_decode($u['perms'], true) ?: []), 'refcode' => $u['refcode'], 'coins' => coins((int)$u['id'])];
+}
+function login_id(): string {
+    $l = strtolower(str('login', 120));
+    if (preg_match('/^(\+91)?[6-9]\d{9}$/', $l)) return substr($l, -10);
+    if (!filter_var($l, FILTER_VALIDATE_EMAIL)) fail('Enter a valid email or 10-digit mobile number');
+    return $l;
+}
+function throttle(string $k, int $max): void {
+    q('DELETE FROM attempts WHERE t<?', [time() - 900]);
+    if ((int)val('SELECT COUNT(*) FROM attempts WHERE k=?', [$k]) >= $max) fail('Too many tries. Wait 15 minutes.', 429);
+    q('INSERT INTO attempts(k,t) VALUES(?,?)', [$k, time()]);
+}
+function new_session(int $uid): string {
+    $t = bin2hex(random_bytes(32));
+    q('INSERT INTO sessions(thash,user_id,exp) VALUES(?,?,?)', [hash('sha256', $t), $uid, time() + 60 * 86400]);
+    return $t;
+}
+function tx(callable $f) {
+    db()->exec('BEGIN IMMEDIATE');
+    try { $r = $f(); db()->exec('COMMIT'); return $r; }
+    catch (Throwable $e) { db()->exec('ROLLBACK'); throw $e; }
+}
+
+$a = (string)($_GET['a'] ?? '');
+$ip = $_SERVER['REMOTE_ADDR'] ?? '';
+if ($a !== 'health' && $a !== 'img' && $a !== 'feed' && ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') fail('Use POST', 405);
+
+try {
+switch ($a) {
+
+case 'health':
+    db();
+    out(['ok' => true, 'app' => 'perkpop', 'owner_ready' => (bool)val("SELECT COUNT(*) FROM users WHERE role='owner'")]);
+
+case 'img': // product photos only; order proofs are never served here
+    $f = (string)($_GET['f'] ?? '');
+    if (!preg_match('/^p[a-f0-9]{32}\.jpg$/', $f) || !is_file(data_dir() . '/uploads/' . $f)) fail('Not found', 404);
+    header('Content-Type: image/jpeg');
+    header('Cache-Control: public, max-age=31536000');
+    readfile(data_dir() . '/uploads/' . $f);
+    exit;
+
+case 'feed':
+    out([
+        'deals' => rows("SELECT id,title,platform,category,mrp,price,url,image,refund,flash,return_days FROM deals WHERE status='live' ORDER BY id DESC LIMIT 1000"),
+        'ads' => rows("SELECT id,brand,text,url,category FROM ads WHERE status='live' ORDER BY id DESC LIMIT 20"),
+        'campaigns' => rows('SELECT id,brand,title,pay FROM campaigns WHERE active=1 ORDER BY id DESC LIMIT 100'),
+    ]);
+
+case 'signup':
+    throttle('signup:' . $ip, 20);
+    $name = str('name', 60); $login = login_id(); $pass = str('password', 200);
+    if (strlen($pass) < 8) fail('Password needs at least 8 characters');
+    $setup = strtoupper(str('setup_code', 40, false)); $ref = strtoupper(str('referral', 20, false));
+    $uid = tx(function () use ($name, $login, $pass, $setup, $ref) {
+        if (val('SELECT COUNT(*) FROM users WHERE login=?', [$login])) fail('This account already exists. Please log in.');
+        $role = 'user';
+        if ($setup !== '') {
+            if (!hash_equals(SETUP_HASH, hash('sha256', $setup))) fail('Wrong owner setup code');
+            if (val("SELECT COUNT(*) FROM users WHERE role='owner'")) fail('The owner account already exists');
+            $role = 'owner';
+        }
+        $by = $ref !== '' ? val('SELECT id FROM users WHERE refcode=?', [$ref]) : false;
+        if ($ref !== '' && !$by) fail('Referral code not found');
+        q('INSERT INTO users(name,login,pass,role,refcode,referred_by,created) VALUES(?,?,?,?,?,?,?)',
+            [$name, $login, password_hash($pass, PASSWORD_DEFAULT), $role, 'POP' . strtoupper(bin2hex(random_bytes(3))), $by ?: null, time()]);
+        return (int)db()->lastInsertId();
+    });
+    out(['token' => new_session($uid), 'user' => public_user(row('SELECT * FROM users WHERE id=?', [$uid]))]);
+
+case 'login':
+    $login = login_id(); $pass = str('password', 200);
+    throttle('login:' . $ip, 30); throttle('login:' . $login, 10);
+    $u = row('SELECT * FROM users WHERE login=?', [$login]);
+    if (!$u || !password_verify($pass, $u['pass'])) fail('Wrong login or password', 401);
+    q('DELETE FROM attempts WHERE k=?', ['login:' . $login]);
+    out(['token' => new_session((int)$u['id']), 'user' => public_user($u)]);
+
+case 'logout':
+    q('DELETE FROM sessions WHERE thash=?', [hash('sha256', $_SERVER['HTTP_X_TOKEN'] ?? '')]);
+    out(['ok' => true]);
+
+case 'mine':
+    $u = me(); $id = $u['id'];
+    out(['user' => public_user($u),
+        'orders' => rows('SELECT id,deal_id,title,platform,paid,amount,refund,order_ref,delivered_on,return_days,status,note,coins,utr,created,(delivery_shot<>\'\') AS has_delivery FROM orders WHERE user_id=? ORDER BY id DESC', [$id]),
+        'ledger' => rows('SELECT n,why,created FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 100', [$id]),
+        'redemptions' => rows('SELECT coins,upi,status,utr,created FROM redemptions WHERE user_id=? ORDER BY id DESC LIMIT 50', [$id]),
+        'applications' => rows('SELECT campaign_id,status FROM applications WHERE user_id=?', [$id])]);
+
+case 'order_add':
+    $u = me();
+    $d = row("SELECT * FROM deals WHERE id=? AND status='live'", [num('deal_id')]);
+    if (!$d) fail('This deal is no longer available');
+    if ($d['platform'] === 'Amazon') fail('Amazon deals do not carry rewards');
+    $ref = strtoupper(str('order_ref', 50)); $paid = num('paid');
+    if ($paid < 1 || $paid > 10000000) fail('Enter the amount you paid');
+    if (val("SELECT COUNT(*) FROM orders WHERE platform=? AND order_ref=? AND status<>'rejected'", [$d['platform'], $ref])) fail('This order ID has already been submitted');
+    $refund = (int)$d['refund'];
+    $pay_to = $refund ? upi() : '';
+    $shot = save_image('order_shot', 'o', true);
+    q('INSERT INTO orders(user_id,deal_id,title,platform,paid,amount,refund,order_ref,order_shot,delivery_shot,delivered_on,return_days,upi,status,note,utr,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        [$u['id'], $d['id'], $d['title'], $d['platform'], $paid, min($paid, (int)$d['price']), $refund, $ref, $shot, '', '', $d['return_days'], $pay_to, 'awaiting_delivery', '', '', time()]);
+    out(['ok' => true]);
+
+case 'order_delivered':
+    $u = me();
+    $o = row("SELECT * FROM orders WHERE id=? AND user_id=? AND status='awaiting_delivery'", [num('order_id'), $u['id']]);
+    if (!$o) fail('Order not found');
+    $day = str('delivered_on', 10);
+    $dt = DateTime::createFromFormat('!Y-m-d', $day, new DateTimeZone('Asia/Kolkata'));
+    if (!$dt || $dt->format('Y-m-d') !== $day || $dt->getTimestamp() > time()) fail('Enter the date it was delivered');
+    $shot = save_image('delivery_shot', 'd', true);
+    q("UPDATE orders SET delivery_shot=?, delivered_on=?, status='review' WHERE id=?", [$shot, $day, $o['id']]);
+    out(['ok' => true]);
+
+case 'redeem':
+    $u = me(); $to = upi();
+    tx(function () use ($u, $to) {
+        $c = coins((int)$u['id']);
+        if ($c < 100) fail('You need at least 100 coins');
+        q('INSERT INTO redemptions(user_id,coins,upi,status,utr,created) VALUES(?,?,?,?,?,?)', [$u['id'], $c, $to, 'requested', '', time()]);
+        credit((int)$u['id'], -$c, 'Redemption requested');
+    });
+    out(['ok' => true]);
+
+case 'apply':
+    $u = me(); $cid = num('campaign_id');
+    if (!val('SELECT COUNT(*) FROM campaigns WHERE id=? AND active=1', [$cid])) fail('Campaign closed');
+    q('INSERT OR IGNORE INTO applications(campaign_id,user_id,handle,created) VALUES(?,?,?,?)', [$cid, $u['id'], str('handle', 80), time()]);
+    out(['ok' => true]);
+
+case 'ad_request':
+    throttle('ad:' . $ip, 5);
+    q("INSERT INTO ads(brand,text,url,category,contact,status,created) VALUES(?,?,?,?,?,'pending',?)",
+        [str('brand', 40), str('text', 80), link_url('url', false), str('category', 40), str('contact', 100), time()]);
+    out(['ok' => true]);
+
+/* ---------- team ---------- */
+case 'admin':
+    $u = me();
+    if ($u['role'] === 'user') fail('Not allowed', 403);
+    $r = ['stats' => ['users' => (int)val('SELECT COUNT(*) FROM users'), 'deals' => (int)val("SELECT COUNT(*) FROM deals WHERE status='live'"), 'orders' => (int)val('SELECT COUNT(*) FROM orders')]];
+    if (can($u, 'create') || can($u, 'edit') || can($u, 'publish') || can($u, 'del')) $r['deals'] = rows('SELECT * FROM deals ORDER BY id DESC LIMIT 1000');
+    if (can($u, 'claims')) {
+        $r['claims'] = rows("SELECT o.id,o.title,o.platform,o.paid,o.amount,o.refund,o.order_ref,o.delivered_on,o.return_days,o.upi,o.status,u.name,u.login FROM orders o JOIN users u ON u.id=o.user_id WHERE o.status='review' OR (o.status='approved' AND o.refund=1) ORDER BY o.id");
+        $r['redemptions'] = rows("SELECT r.id,r.coins,r.upi,u.name,u.login FROM redemptions r JOIN users u ON u.id=r.user_id WHERE r.status='requested' ORDER BY r.id");
+    }
+    if (can($u, 'ads')) {
+        $r['ads'] = rows('SELECT * FROM ads ORDER BY id DESC LIMIT 100');
+        $r['campaigns'] = rows('SELECT * FROM campaigns ORDER BY id DESC LIMIT 100');
+        $r['applications'] = rows("SELECT a.id,a.handle,a.status,c.brand,c.title,u.name,u.login FROM applications a JOIN campaigns c ON c.id=a.campaign_id JOIN users u ON u.id=a.user_id WHERE a.status='applied' ORDER BY a.id");
+    }
+    if ($u['role'] === 'owner') {
+        $r['team'] = array_map(fn($t) => ['id' => (int)$t['id'], 'name' => $t['name'], 'login' => $t['login'], 'perms' => json_decode($t['perms'], true) ?: []], rows("SELECT * FROM users WHERE role='staff' ORDER BY name"));
+        $r['log'] = rows('SELECT l.what,l.created,u.name FROM log l JOIN users u ON u.id=l.user_id ORDER BY l.id DESC LIMIT 50');
+    }
+    out($r);
+
+case 'deal_save':
+    $u = me(); $id = num('id');
+    if (!can($u, $id ? 'edit' : 'create')) fail('You do not have this right', 403);
+    $title = str('title', 100); $platform = str('platform', 30); $cat = str('category', 40);
+    if (!in_array($platform, PLATFORMS, true)) fail('Unknown platform');
+    $mrp = num('mrp'); $price = num('price');
+    if ($price < 1 || $mrp < $price || $mrp > 10000000) fail('Check the MRP and deal price');
+    $url = link_url('url', true);
+    $refund = ($platform !== 'Amazon' && !empty($in['refund'])) ? 1 : 0;
+    $days = max(0, min(60, num('return_days')));
+    // Anyone without publish rights sends new and edited deals back for approval.
+    $status = can($u, 'publish') ? 'live' : 'pending';
+    $img = save_image('image_data', 'p', false);
+    if ($id) {
+        $old = row('SELECT * FROM deals WHERE id=?', [$id]); if (!$old) fail('Deal not found');
+        q('UPDATE deals SET title=?,platform=?,category=?,mrp=?,price=?,url=?,image=?,refund=?,flash=?,return_days=?,status=? WHERE id=?',
+            [$title, $platform, $cat, $mrp, $price, $url, $img ?: $old['image'], $refund, empty($in['flash']) ? 0 : 1, $days, $status, $id]);
+    } else {
+        q('INSERT INTO deals(title,platform,category,mrp,price,url,image,refund,flash,return_days,status,created_by,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            [$title, $platform, $cat, $mrp, $price, $url, $img, $refund, empty($in['flash']) ? 0 : 1, $days, $status, $u['id'], time()]);
+    }
+    audit($u, ($id ? 'Edited' : 'Created') . " deal: $title");
+    out(['ok' => true, 'status' => $status]);
+
+case 'deal_approve':
+    $u = need('publish'); q("UPDATE deals SET status='live' WHERE id=?", [num('id')]); audit($u, 'Approved deal #' . num('id')); out(['ok' => true]);
+
+case 'deal_delete':
+    $u = need('del'); q('DELETE FROM deals WHERE id=?', [num('id')]); audit($u, 'Deleted deal #' . num('id')); out(['ok' => true]);
+
+case 'proof':
+    need('claims');
+    $o = row('SELECT order_shot,delivery_shot FROM orders WHERE id=?', [num('order_id')]); if (!$o) fail('Not found', 404);
+    $r = [];
+    foreach ([$o['order_shot'], $o['delivery_shot']] as $f) if ($f && is_file(data_dir() . "/uploads/$f")) $r[] = 'data:image/jpeg;base64,' . base64_encode(file_get_contents(data_dir() . "/uploads/$f"));
+    out(['images' => $r]);
+
+case 'claim_decide':
+    $u = need('claims'); $id = num('order_id'); $ok = !empty($in['approve']); $note = str('note', 200, !$ok);
+    tx(function () use ($u, $id, $ok, $note) {
+        $o = row("SELECT * FROM orders WHERE id=? AND status='review'", [$id]); if (!$o) fail('Already handled');
+        if ($o['user_id'] == $u['id'] && $u['role'] !== 'owner') fail('You cannot approve your own order');
+        if (!$ok) { q("UPDATE orders SET status='rejected', note=? WHERE id=?", [$note, $id]); audit($u, "Rejected order #$id"); return; }
+        $closes = (new DateTime($o['delivered_on'], new DateTimeZone('Asia/Kolkata')))->modify('+' . ((int)$o['return_days'] + 1) . ' days');
+        if ($closes->getTimestamp() > time()) fail('Return window is open. Approve on or after ' . $closes->format('d M Y'));
+        $c = intdiv((int)$o['amount'], 100);
+        q("UPDATE orders SET status='approved', coins=? WHERE id=?", [$c, $id]);
+        credit((int)$o['user_id'], $c, 'Purchase: ' . $o['title']);
+        $buyer = row('SELECT * FROM users WHERE id=?', [$o['user_id']]);
+        if ($buyer['referred_by'] && !$buyer['referral_paid']) {
+            credit((int)$buyer['id'], 100, 'Referral welcome bonus');
+            credit((int)$buyer['referred_by'], 100, 'Referral bonus for ' . $buyer['name']);
+            q('UPDATE users SET referral_paid=1 WHERE id=?', [$buyer['id']]);
+        }
+        audit($u, "Approved order #$id");
+    });
+    out(['ok' => true]);
+
+case 'refund_paid':
+    $u = need('claims'); $utr = str('utr', 40);
+    $n = q("UPDATE orders SET status='paid', utr=? WHERE id=? AND status='approved' AND refund=1", [$utr, num('order_id')])->rowCount();
+    if (!$n) fail('Already handled');
+    audit($u, 'Marked refund paid, order #' . num('order_id')); out(['ok' => true]);
+
+case 'redeem_decide':
+    $u = need('claims'); $id = num('id'); $ok = !empty($in['approve']); $utr = str('utr', 40, $ok);
+    tx(function () use ($u, $id, $ok, $utr) {
+        $r = row("SELECT * FROM redemptions WHERE id=? AND status='requested'", [$id]); if (!$r) fail('Already handled');
+        q('UPDATE redemptions SET status=?, utr=? WHERE id=?', [$ok ? 'paid' : 'rejected', $utr, $id]);
+        if (!$ok) credit((int)$r['user_id'], (int)$r['coins'], 'Redemption returned');
+        audit($u, ($ok ? 'Paid' : 'Rejected') . " redemption #$id");
+    });
+    out(['ok' => true]);
+
+case 'ad_status':
+    $u = need('ads'); $s = str('status', 10); if (!in_array($s, ['live', 'off'], true)) fail('Bad status');
+    q('UPDATE ads SET status=? WHERE id=?', [$s, num('id')]); audit($u, "Ad #" . num('id') . " set $s"); out(['ok' => true]);
+
+case 'campaign_save':
+    $u = need('ads');
+    if (num('id')) q('UPDATE campaigns SET active=0 WHERE id=?', [num('id')]);
+    else q('INSERT INTO campaigns(brand,title,pay,created) VALUES(?,?,?,?)', [str('brand', 40), str('title', 80), str('pay', 40), time()]);
+    audit($u, 'Updated campaigns'); out(['ok' => true]);
+
+case 'application_decide':
+    $u = need('ads');
+    q('UPDATE applications SET status=? WHERE id=?', [empty($in['approve']) ? 'declined' : 'selected', num('id')]); out(['ok' => true]);
+
+case 'team_save':
+    $u = owner(); $login = login_id();
+    $t = row('SELECT * FROM users WHERE login=?', [$login]);
+    if (!$t) fail('Ask this person to sign up first, then add them');
+    if ($t['role'] === 'owner') fail('The owner already has every right');
+    $perms = array_values(array_intersect(PERMS, is_array($in['perms'] ?? null) ? $in['perms'] : []));
+    q('UPDATE users SET role=?, perms=? WHERE id=?', [$perms ? 'staff' : 'user', json_encode($perms), $t['id']]);
+    audit($u, "Set rights for {$t['name']}: " . (implode(', ', $perms) ?: 'none'));
+    out(['ok' => true]);
+
+case 'password_reset':
+    $u = owner(); $login = login_id(); $pass = str('password', 200);
+    if (strlen($pass) < 8) fail('Password needs at least 8 characters');
+    $t = row('SELECT id,name FROM users WHERE login=?', [$login]); if (!$t) fail('No such account');
+    q('UPDATE users SET pass=? WHERE id=?', [password_hash($pass, PASSWORD_DEFAULT), $t['id']]);
+    q('DELETE FROM sessions WHERE user_id=?', [$t['id']]);
+    audit($u, "Reset password for {$t['name']}"); out(['ok' => true]);
+
+default:
+    fail('Unknown request', 404);
+}
+} catch (Throwable $e) {
+    error_log('perkpop: ' . $e->getMessage());
+    fail('Something went wrong on the server', 500);
+}

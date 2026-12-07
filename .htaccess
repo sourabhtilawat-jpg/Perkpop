@@ -1,0 +1,5 @@
+Options -Indexes
+DirectoryIndex index.html
+RedirectMatch 404 /\.git
+RedirectMatch 404 /perkpop/src/
+AddType application/vnd.android.package-archive .apk

@@ -1,0 +1,7 @@
+src/android/obj/
+src/android/bin/
+src/android/assets/
+*.keystore
+*.jks
+*.sqlite
+perkpop_data/
