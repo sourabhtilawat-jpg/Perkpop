@@ -45,7 +45,10 @@ function db(): PDO {
     CREATE TABLE IF NOT EXISTS redemptions(id INTEGER PRIMARY KEY, user_id INTEGER, coins INTEGER, upi TEXT, status TEXT, utr TEXT, created INTEGER);
     CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, user_id INTEGER, n INTEGER, why TEXT, created INTEGER);
     CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, user_id INTEGER, what TEXT, created INTEGER);
+    CREATE TABLE IF NOT EXISTS otps(phone TEXT PRIMARY KEY, hash TEXT, exp INTEGER, tries INTEGER);
+    CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
     ");
+    if (!in_array('verified', array_column($p->query('PRAGMA table_info(users)')->fetchAll(), 'name'), true)) $p->exec('ALTER TABLE users ADD COLUMN verified INTEGER DEFAULT 0');
     return $p;
 }
 function q(string $sql, array $a = []): PDOStatement { $s = db()->prepare($sql); $s->execute($a); return $s; }
@@ -129,6 +132,44 @@ function tx(callable $f) {
     catch (Throwable $e) { db()->exec('ROLLBACK'); throw $e; }
 }
 
+function setting(string $k): string { return (string)(val('SELECT v FROM settings WHERE k=?', [$k]) ?: ''); }
+function otp_ready(): bool {
+    $p = setting('sms_provider');
+    return setting('sms_key') !== '' && ($p === '2factor' || ($p === 'msg91' && setting('sms_template') !== ''));
+}
+function mobile(): string {
+    $m = preg_replace('/[\s-]/', '', str('mobile', 16));
+    if (!preg_match('/^(\+?91)?([6-9]\d{9})$/', $m, $x)) fail('Enter a valid 10-digit mobile number');
+    return $x[2];
+}
+function send_sms(string $phone, string $code): bool {
+    $key = setting('sms_key'); $tpl = setting('sms_template'); $base = getenv('PERKPOP_SMS_BASE');
+    if (setting('sms_provider') === 'msg91') {
+        $url = ($base ?: 'https://control.msg91.com') . '/api/v5/otp?' . http_build_query(['template_id' => $tpl, 'mobile' => '91' . $phone, 'otp' => $code, 'otp_expiry' => 5]);
+        $opt = [CURLOPT_POST => true, CURLOPT_POSTFIELDS => '{}', CURLOPT_HTTPHEADER => ['authkey: ' . $key, 'Content-Type: application/json']];
+    } else {
+        $url = ($base ?: 'https://2factor.in') . '/API/V1/' . rawurlencode($key) . '/SMS/+91' . $phone . '/' . $code . ($tpl !== '' ? '/' . rawurlencode($tpl) : '');
+        $opt = [];
+    }
+    $c = curl_init($url);
+    curl_setopt_array($c, $opt + [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15]);
+    $res = curl_exec($c); $http = curl_getinfo($c, CURLINFO_HTTP_CODE); curl_close($c);
+    $j = json_decode((string)$res, true);
+    $ok = $http === 200 && is_array($j) && (strtolower((string)($j['type'] ?? '')) === 'success' || ($j['Status'] ?? '') === 'Success');
+    if (!$ok) error_log('perkpop sms failed: HTTP ' . $http . ' ' . substr(str_replace($key, '***', (string)$res), 0, 200));
+    return $ok;
+}
+function issue_otp(string $phone): void {
+    if (!otp_ready()) fail('Mobile OTP is not switched on yet. Use a password.');
+    throttle('otp:' . $phone, 3);
+    // Caps protect the SMS balance from abuse.
+    throttle('otpip:' . ($_SERVER['REMOTE_ADDR'] ?? ''), 15);
+    throttle('otpall', 200);
+    $code = (string)random_int(100000, 999999);
+    q('INSERT OR REPLACE INTO otps(phone,hash,exp,tries) VALUES(?,?,?,0)', [$phone, password_hash($code, PASSWORD_DEFAULT), time() + 300]);
+    if (!send_sms($phone, $code)) fail('Could not send the SMS. Try again later.', 502);
+}
+
 $a = (string)($_GET['a'] ?? '');
 $ip = $_SERVER['REMOTE_ADDR'] ?? '';
 if ($a !== 'health' && $a !== 'img' && $a !== 'feed' && ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') fail('Use POST', 405);
@@ -150,6 +191,7 @@ case 'img': // product photos only; order proofs are never served here
 
 case 'feed':
     out([
+        'otp' => otp_ready(),
         'deals' => rows("SELECT id,title,platform,category,mrp,price,url,image,refund,flash,return_days FROM deals WHERE status='live' ORDER BY id DESC LIMIT 1000"),
         'ads' => rows("SELECT id,brand,text,url,category FROM ads WHERE status='live' ORDER BY id DESC LIMIT 20"),
         'campaigns' => rows('SELECT id,brand,title,pay FROM campaigns WHERE active=1 ORDER BY id DESC LIMIT 100'),
@@ -183,6 +225,68 @@ case 'login':
     if (!$u || !password_verify($pass, $u['pass'])) fail('Wrong login or password', 401);
     q('DELETE FROM attempts WHERE k=?', ['login:' . $login]);
     out(['token' => new_session((int)$u['id']), 'user' => public_user($u)]);
+
+case 'otp_send':
+    $phone = mobile();
+    issue_otp($phone);
+    out(['ok' => true, 'is_new' => !val('SELECT COUNT(*) FROM users WHERE login=?', [$phone])]);
+
+case 'otp_verify':
+    $phone = mobile(); $code = str('code', 6);
+    $name = str('name', 60, false); $ref = strtoupper(str('referral', 20, false));
+    // The try is counted before checking, so parallel guesses cannot get extra attempts.
+    $o = tx(function () use ($phone) {
+        $o = row('SELECT * FROM otps WHERE phone=? AND exp>? AND tries<5', [$phone, time()]);
+        if ($o) q('UPDATE otps SET tries=tries+1 WHERE phone=?', [$phone]);
+        return $o;
+    });
+    if (!$o) fail('Code expired. Request a new one.');
+    if (!password_verify($code, $o['hash'])) fail('Wrong code');
+    $uid = tx(function () use ($phone, $name, $ref) {
+        $u = row('SELECT * FROM users WHERE login=?', [$phone]);
+        if ($u) {
+            // Someone may have registered this number without owning it: drop that password and its sessions.
+            if (!$u['verified'] && $u['role'] !== 'owner') {
+                q('UPDATE users SET pass=? WHERE id=?', [password_hash(bin2hex(random_bytes(24)), PASSWORD_DEFAULT), $u['id']]);
+                q('DELETE FROM sessions WHERE user_id=?', [$u['id']]);
+            }
+            q('UPDATE users SET verified=1 WHERE id=?', [$u['id']]);
+            $id = (int)$u['id'];
+        } else {
+            if ($name === '') fail('Please fill in: name');
+            $by = $ref !== '' ? val('SELECT id FROM users WHERE refcode=?', [$ref]) : false;
+            if ($ref !== '' && !$by) fail('Referral code not found');
+            q('INSERT INTO users(name,login,pass,refcode,referred_by,verified,created) VALUES(?,?,?,?,?,1,?)',
+                [$name, $phone, password_hash(bin2hex(random_bytes(24)), PASSWORD_DEFAULT), 'POP' . strtoupper(bin2hex(random_bytes(3))), $by ?: null, time()]);
+            $id = (int)db()->lastInsertId();
+        }
+        q('DELETE FROM otps WHERE phone=?', [$phone]);
+        return $id;
+    });
+    out(['token' => new_session($uid), 'user' => public_user(row('SELECT * FROM users WHERE id=?', [$uid]))]);
+
+case 'sms_get':
+    owner();
+    out(['provider' => setting('sms_provider') ?: '2factor', 'template' => setting('sms_template'), 'key_saved' => setting('sms_key') !== '']);
+
+case 'sms_save':
+    $u = owner();
+    $provider = str('provider', 10);
+    if (!in_array($provider, ['2factor', 'msg91'], true)) fail('Unknown SMS service');
+    $key = str('key', 200, false); $tpl = str('template', 80, false);
+    if ($provider === 'msg91' && $tpl === '') fail('MSG91 needs a template ID');
+    if ($provider !== setting('sms_provider') && $key === '') fail('Paste the API key for this service');
+    q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', ['sms_provider', $provider]);
+    q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', ['sms_template', $tpl]);
+    if ($key !== '') q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', ['sms_key', $key]);
+    audit($u, 'Updated SMS settings');
+    out(['ok' => true]);
+
+case 'sms_off':
+    $u = owner(); q("DELETE FROM settings WHERE k='sms_key'"); audit($u, 'Switched mobile OTP off'); out(['ok' => true]);
+
+case 'sms_test':
+    owner(); issue_otp(mobile()); out(['ok' => true]);
 
 case 'logout':
     q('DELETE FROM sessions WHERE thash=?', [hash('sha256', $_SERVER['HTTP_X_TOKEN'] ?? '')]);
