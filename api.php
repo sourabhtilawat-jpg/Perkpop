@@ -159,6 +159,54 @@ function send_sms(string $phone, string $code): bool {
     if (!$ok) error_log('perkpop sms failed: HTTP ' . $http . ' ' . substr(str_replace($key, '***', (string)$res), 0, 200));
     return $ok;
 }
+function mail_ready(): bool { return setting('mail_host') !== '' && setting('mail_user') !== '' && setting('mail_pass') !== ''; }
+// Sends one plain-text message over SMTP with TLS (port 465). Returns '' on success, otherwise the reason.
+function send_mail(string $to, string $subject, string $text): string {
+    $user = setting('mail_user'); $pass = setting('mail_pass');
+    if (preg_match('/[\s"<>\\\\]/', $to)) return 'Unsupported email address';
+    $s = @stream_socket_client(getenv('PERKPOP_SMTP') ?: 'ssl://' . setting('mail_host') . ':465', $errno, $errstr, 15);
+    if (!$s) return 'Cannot connect to the mail server';
+    stream_set_timeout($s, 15);
+    $say = function (?string $line, string $want, string $stage) use ($s): string {
+        if ($line !== null) fwrite($s, $line . "\r\n");
+        do { $r = fgets($s, 600); } while ($r !== false && isset($r[3]) && $r[3] === '-');
+        if ($r !== false && str_starts_with($r, $want)) return '';
+        return $stage . ($r !== false ? ' (' . trim(substr($r, 0, 120)) . ')' : ' (no reply)');
+    };
+    $domain = substr(strrchr($user, '@'), 1);
+    $msg = implode("\r\n", ['Date: ' . date('r'), 'Message-ID: <' . bin2hex(random_bytes(12)) . '@' . $domain . '>',
+        'From: PerkPop <' . $user . '>', 'To: <' . $to . '>', 'Subject: ' . $subject,
+        'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8', '', $text, '.']);
+    $err = $say(null, '220', 'Mail server refused')
+        ?: $say('EHLO ' . $domain, '250', 'Mail server refused')
+        ?: $say('AUTH LOGIN', '334', 'Mail login not accepted')
+        ?: $say(base64_encode($user), '334', 'Mail login not accepted')
+        ?: $say(base64_encode($pass), '235', 'Wrong email or password')
+        ?: $say('MAIL FROM:<' . $user . '>', '250', 'Sender refused')
+        ?: $say('RCPT TO:<' . $to . '>', '250', 'Recipient refused')
+        ?: $say('DATA', '354', 'Message refused')
+        ?: $say($msg, '250', 'Message refused');
+    fwrite($s, "QUIT\r\n");
+    fclose($s);
+    if ($err !== '') error_log('perkpop mail failed: ' . $err);
+    return $err;
+}
+// The account an OTP is for: an email, or a mobile number (older app versions send "mobile").
+function otp_target(): string {
+    global $in;
+    if (!empty($in['mobile'])) return mobile();
+    return login_id();
+}
+function issue_email_otp(string $email, bool $explain = false): void {
+    if (!mail_ready()) fail('Email OTP is not switched on yet. Use a password.');
+    throttle('otp:' . $email, 3);
+    throttle('otpip:' . ($_SERVER['REMOTE_ADDR'] ?? ''), 15);
+    throttle('mailall', 100);
+    $code = (string)random_int(100000, 999999);
+    q('INSERT OR REPLACE INTO otps(phone,hash,exp,tries) VALUES(?,?,?,0)', [$email, password_hash($code, PASSWORD_DEFAULT), time() + 300]);
+    $err = send_mail($email, 'Your PerkPop login code', "Your PerkPop login code is $code\r\n\r\nIt works for 5 minutes. Do not share it with anyone.\r\nIf you did not ask for it, ignore this email.");
+    if ($err !== '') fail($explain ? $err : 'Could not send the email. Try again later.', 502);
+}
 function issue_otp(string $phone): void {
     if (!otp_ready()) fail('Mobile OTP is not switched on yet. Use a password.');
     throttle('otp:' . $phone, 3);
@@ -192,6 +240,7 @@ case 'img': // product photos only; order proofs are never served here
 case 'feed':
     out([
         'otp' => otp_ready(),
+        'email_otp' => mail_ready(),
         'deals' => rows("SELECT id,title,platform,category,mrp,price,url,image,refund,flash,return_days FROM deals WHERE status='live' ORDER BY id DESC LIMIT 1000"),
         'ads' => rows("SELECT id,brand,text,url,category FROM ads WHERE status='live' ORDER BY id DESC LIMIT 20"),
         'campaigns' => rows('SELECT id,brand,title,pay FROM campaigns WHERE active=1 ORDER BY id DESC LIMIT 100'),
@@ -227,25 +276,25 @@ case 'login':
     out(['token' => new_session((int)$u['id']), 'user' => public_user($u)]);
 
 case 'otp_send':
-    $phone = mobile();
-    issue_otp($phone);
-    out(['ok' => true, 'is_new' => !val('SELECT COUNT(*) FROM users WHERE login=?', [$phone])]);
+    $to = otp_target();
+    if (str_contains($to, '@')) issue_email_otp($to); else issue_otp($to);
+    out(['ok' => true, 'is_new' => !val('SELECT COUNT(*) FROM users WHERE login=?', [$to])]);
 
 case 'otp_verify':
-    $phone = mobile(); $code = str('code', 6);
+    $to = otp_target(); $code = str('code', 6);
     $name = str('name', 60, false); $ref = strtoupper(str('referral', 20, false));
     // The try is counted before checking, so parallel guesses cannot get extra attempts.
-    $o = tx(function () use ($phone) {
-        $o = row('SELECT * FROM otps WHERE phone=? AND exp>? AND tries<5', [$phone, time()]);
-        if ($o) q('UPDATE otps SET tries=tries+1 WHERE phone=?', [$phone]);
+    $o = tx(function () use ($to) {
+        $o = row('SELECT * FROM otps WHERE phone=? AND exp>? AND tries<5', [$to, time()]);
+        if ($o) q('UPDATE otps SET tries=tries+1 WHERE phone=?', [$to]);
         return $o;
     });
     if (!$o) fail('Code expired. Request a new one.');
     if (!password_verify($code, $o['hash'])) fail('Wrong code');
-    $uid = tx(function () use ($phone, $name, $ref) {
-        $u = row('SELECT * FROM users WHERE login=?', [$phone]);
+    $uid = tx(function () use ($to, $name, $ref) {
+        $u = row('SELECT * FROM users WHERE login=?', [$to]);
         if ($u) {
-            // Someone may have registered this number without owning it: drop that password and its sessions.
+            // Someone may have registered this email or number without owning it: drop that password and its sessions.
             if (!$u['verified'] && $u['role'] !== 'owner') {
                 q('UPDATE users SET pass=? WHERE id=?', [password_hash(bin2hex(random_bytes(24)), PASSWORD_DEFAULT), $u['id']]);
                 q('DELETE FROM sessions WHERE user_id=?', [$u['id']]);
@@ -257,13 +306,39 @@ case 'otp_verify':
             $by = $ref !== '' ? val('SELECT id FROM users WHERE refcode=?', [$ref]) : false;
             if ($ref !== '' && !$by) fail('Referral code not found');
             q('INSERT INTO users(name,login,pass,refcode,referred_by,verified,created) VALUES(?,?,?,?,?,1,?)',
-                [$name, $phone, password_hash(bin2hex(random_bytes(24)), PASSWORD_DEFAULT), 'POP' . strtoupper(bin2hex(random_bytes(3))), $by ?: null, time()]);
+                [$name, $to, password_hash(bin2hex(random_bytes(24)), PASSWORD_DEFAULT), 'POP' . strtoupper(bin2hex(random_bytes(3))), $by ?: null, time()]);
             $id = (int)db()->lastInsertId();
         }
-        q('DELETE FROM otps WHERE phone=?', [$phone]);
+        q('DELETE FROM otps WHERE phone=?', [$to]);
         return $id;
     });
     out(['token' => new_session($uid), 'user' => public_user(row('SELECT * FROM users WHERE id=?', [$uid]))]);
+
+case 'mail_get':
+    owner();
+    out(['host' => setting('mail_host') ?: 'smtp.gmail.com', 'user' => setting('mail_user'), 'pass_saved' => setting('mail_pass') !== '']);
+
+case 'mail_save':
+    $u = owner();
+    $host = strtolower(str('host', 100)); $user = strtolower(str('user', 120)); $pass = str('password', 200, false);
+    if (!preg_match('/^[a-z0-9-]+(\.[a-z0-9-]+)+$/', $host)) fail('Enter a mail server name, like smtp.gmail.com');
+    if (!filter_var($user, FILTER_VALIDATE_EMAIL) || preg_match('/[\s"<>]/', $user)) fail('Enter the sending email address');
+    // A saved password is never reused with a different server or mailbox.
+    if (($host !== setting('mail_host') || $user !== setting('mail_user') || setting('mail_pass') === '') && $pass === '') fail('Enter the mail password');
+    if ($host === 'smtp.gmail.com') $pass = str_replace(' ', '', $pass);
+    q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', ['mail_host', $host]);
+    q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', ['mail_user', $user]);
+    if ($pass !== '') q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', ['mail_pass', $pass]);
+    audit($u, 'Updated email OTP settings');
+    out(['ok' => true]);
+
+case 'mail_off':
+    $u = owner(); q("DELETE FROM settings WHERE k='mail_pass'"); audit($u, 'Switched email OTP off'); out(['ok' => true]);
+
+case 'mail_test':
+    owner(); $to = login_id();
+    if (!str_contains($to, '@')) fail('Enter an email address');
+    issue_email_otp($to, true); out(['ok' => true]);
 
 case 'sms_get':
     owner();
