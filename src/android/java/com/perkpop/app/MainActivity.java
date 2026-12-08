@@ -29,7 +29,7 @@ public class MainActivity extends Activity {
             @SuppressWarnings("deprecation")
             public boolean shouldOverrideUrlLoading(WebView v, String url) {
                 if (url.startsWith("file:///android_asset/")) return false;
-                if (url.startsWith("https://") || url.startsWith("http://")) {
+                if (url.startsWith("https://") || url.startsWith("http://") || url.startsWith("mailto:")) {
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                     } catch (Exception e) {

@@ -49,6 +49,11 @@ function db(): PDO {
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
     ");
     if (!in_array('verified', array_column($p->query('PRAGMA table_info(users)')->fetchAll(), 'name'), true)) $p->exec('ALTER TABLE users ADD COLUMN verified INTEGER DEFAULT 0');
+    foreach (['users' => ['blocked INTEGER DEFAULT 0'], 'deals' => ["about TEXT DEFAULT ''", "emoji TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'],
+        'ads' => ["image TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'], 'campaigns' => ['sample INTEGER DEFAULT 0']] as $table => $cols) {
+        $have = array_column($p->query("PRAGMA table_info($table)")->fetchAll(), 'name');
+        foreach ($cols as $c) if (!in_array(strtok($c, ' '), $have, true)) $p->exec("ALTER TABLE $table ADD COLUMN $c");
+    }
     return $p;
 }
 function q(string $sql, array $a = []): PDOStatement { $s = db()->prepare($sql); $s->execute($a); return $s; }
@@ -96,7 +101,7 @@ function save_image(string $k, string $prefix, bool $required): string {
 
 function me(bool $required = true): ?array {
     $t = $_SERVER['HTTP_X_TOKEN'] ?? '';
-    $u = $t ? row('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.thash=? AND s.exp>?', [hash('sha256', $t), time()]) : null;
+    $u = $t ? row('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.thash=? AND s.exp>? AND u.blocked=0', [hash('sha256', $t), time()]) : null;
     if (!$u && $required) fail('Please log in again', 401);
     return $u;
 }
@@ -122,6 +127,7 @@ function throttle(string $k, int $max): void {
     q('INSERT INTO attempts(k,t) VALUES(?,?)', [$k, time()]);
 }
 function new_session(int $uid): string {
+    if (val('SELECT blocked FROM users WHERE id=?', [$uid])) fail('This account is blocked. Contact support.', 403);
     $t = bin2hex(random_bytes(32));
     q('INSERT INTO sessions(thash,user_id,exp) VALUES(?,?,?)', [hash('sha256', $t), $uid, time() + 60 * 86400]);
     return $t;
@@ -133,6 +139,14 @@ function tx(callable $f) {
 }
 
 function setting(string $k): string { return (string)(val('SELECT v FROM settings WHERE k=?', [$k]) ?: ''); }
+// Everything the owner can customise. Public: sent to every visitor with the feed.
+function cfg(): array {
+    $d = ['name' => 'PerkPop', 'tagline' => 'Deals, coins and creator collabs in one app', 'notice' => '', 'color' => '#5b2ee5', 'support' => '',
+        'privacy' => '', 'terms' => '', 'per_coin' => 100, 'referral' => 100, 'min_redeem' => 100, 'categories' => [], 'platforms' => [], 'show_flash' => 1, 'show_promo' => 1];
+    $saved = json_decode(setting('cfg') ?: '{}', true);
+    return array_merge($d, is_array($saved) ? $saved : []);
+}
+function platforms(): array { return array_merge(PLATFORMS, cfg()['platforms']); }
 function otp_ready(): bool {
     $p = setting('sms_provider');
     return setting('sms_key') !== '' && ($p === '2factor' || ($p === 'msg91' && setting('sms_template') !== ''));
@@ -241,8 +255,9 @@ case 'feed':
     out([
         'otp' => otp_ready(),
         'email_otp' => mail_ready(),
-        'deals' => rows("SELECT id,title,platform,category,mrp,price,url,image,refund,flash,return_days FROM deals WHERE status='live' ORDER BY id DESC LIMIT 1000"),
-        'ads' => rows("SELECT id,brand,text,url,category FROM ads WHERE status='live' ORDER BY id DESC LIMIT 20"),
+        'cfg' => cfg(),
+        'deals' => rows("SELECT id,title,platform,category,mrp,price,url,image,refund,flash,return_days,about,emoji,sample FROM deals WHERE status='live' ORDER BY id DESC LIMIT 1000"),
+        'ads' => rows("SELECT id,brand,text,url,category,image FROM ads WHERE status='live' ORDER BY id DESC LIMIT 20"),
         'campaigns' => rows('SELECT id,brand,title,pay FROM campaigns WHERE active=1 ORDER BY id DESC LIMIT 100'),
     ]);
 
@@ -379,6 +394,7 @@ case 'order_add':
     $u = me();
     $d = row("SELECT * FROM deals WHERE id=? AND status='live'", [num('deal_id')]);
     if (!$d) fail('This deal is no longer available');
+    if ($d['sample']) fail('This is a sample deal. Orders cannot be added.');
     if ($d['platform'] === 'Amazon') fail('Amazon deals do not carry rewards');
     $ref = strtoupper(str('order_ref', 50)); $paid = num('paid');
     if ($paid < 1 || $paid > 10000000) fail('Enter the amount you paid');
@@ -405,7 +421,8 @@ case 'redeem':
     $u = me(); $to = upi();
     tx(function () use ($u, $to) {
         $c = coins((int)$u['id']);
-        if ($c < 100) fail('You need at least 100 coins');
+        $min = (int)cfg()['min_redeem'];
+        if ($c < $min) fail("You need at least $min coins");
         q('INSERT INTO redemptions(user_id,coins,upi,status,utr,created) VALUES(?,?,?,?,?,?)', [$u['id'], $c, $to, 'requested', '', time()]);
         credit((int)$u['id'], -$c, 'Redemption requested');
     });
@@ -414,6 +431,7 @@ case 'redeem':
 case 'apply':
     $u = me(); $cid = num('campaign_id');
     if (!val('SELECT COUNT(*) FROM campaigns WHERE id=? AND active=1', [$cid])) fail('Campaign closed');
+    if (val('SELECT sample FROM campaigns WHERE id=?', [$cid])) fail('This is a sample campaign');
     q('INSERT OR IGNORE INTO applications(campaign_id,user_id,handle,created) VALUES(?,?,?,?)', [$cid, $u['id'], str('handle', 80), time()]);
     out(['ok' => true]);
 
@@ -448,7 +466,7 @@ case 'deal_save':
     $u = me(); $id = num('id');
     if (!can($u, $id ? 'edit' : 'create')) fail('You do not have this right', 403);
     $title = str('title', 100); $platform = str('platform', 30); $cat = str('category', 40);
-    if (!in_array($platform, PLATFORMS, true)) fail('Unknown platform');
+    if (!in_array($platform, platforms(), true)) fail('Unknown platform');
     $mrp = num('mrp'); $price = num('price');
     if ($price < 1 || $mrp < $price || $mrp > 10000000) fail('Check the MRP and deal price');
     $url = link_url('url', true);
@@ -457,13 +475,14 @@ case 'deal_save':
     // Anyone without publish rights sends new and edited deals back for approval.
     $status = can($u, 'publish') ? 'live' : 'pending';
     $img = save_image('image_data', 'p', false);
+    $about = str('about', 600, false);
     if ($id) {
         $old = row('SELECT * FROM deals WHERE id=?', [$id]); if (!$old) fail('Deal not found');
-        q('UPDATE deals SET title=?,platform=?,category=?,mrp=?,price=?,url=?,image=?,refund=?,flash=?,return_days=?,status=? WHERE id=?',
-            [$title, $platform, $cat, $mrp, $price, $url, $img ?: $old['image'], $refund, empty($in['flash']) ? 0 : 1, $days, $status, $id]);
+        q('UPDATE deals SET title=?,platform=?,category=?,mrp=?,price=?,url=?,image=?,refund=?,flash=?,return_days=?,status=?,about=?,sample=? WHERE id=?',
+            [$title, $platform, $cat, $mrp, $price, $url, $img ?: $old['image'], $refund, empty($in['flash']) ? 0 : 1, $days, $status, $about, ($old['sample'] && $url === $old['url']) ? 1 : 0, $id]);
     } else {
-        q('INSERT INTO deals(title,platform,category,mrp,price,url,image,refund,flash,return_days,status,created_by,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-            [$title, $platform, $cat, $mrp, $price, $url, $img, $refund, empty($in['flash']) ? 0 : 1, $days, $status, $u['id'], time()]);
+        q('INSERT INTO deals(title,platform,category,mrp,price,url,image,refund,flash,return_days,status,created_by,created,about) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            [$title, $platform, $cat, $mrp, $price, $url, $img, $refund, empty($in['flash']) ? 0 : 1, $days, $status, $u['id'], time(), $about]);
     }
     audit($u, ($id ? 'Edited' : 'Created') . " deal: $title");
     out(['ok' => true, 'status' => $status]);
@@ -489,13 +508,13 @@ case 'claim_decide':
         if (!$ok) { q("UPDATE orders SET status='rejected', note=? WHERE id=?", [$note, $id]); audit($u, "Rejected order #$id"); return; }
         $closes = (new DateTime($o['delivered_on'], new DateTimeZone('Asia/Kolkata')))->modify('+' . ((int)$o['return_days'] + 1) . ' days');
         if ($closes->getTimestamp() > time()) fail('Return window is open. Approve on or after ' . $closes->format('d M Y'));
-        $c = intdiv((int)$o['amount'], 100);
+        $cfg = cfg(); $c = intdiv((int)$o['amount'], max(1, (int)$cfg['per_coin'])); $bonus = (int)$cfg['referral'];
         q("UPDATE orders SET status='approved', coins=? WHERE id=?", [$c, $id]);
         credit((int)$o['user_id'], $c, 'Purchase: ' . $o['title']);
         $buyer = row('SELECT * FROM users WHERE id=?', [$o['user_id']]);
         if ($buyer['referred_by'] && !$buyer['referral_paid']) {
-            credit((int)$buyer['id'], 100, 'Referral welcome bonus');
-            credit((int)$buyer['referred_by'], 100, 'Referral bonus for ' . $buyer['name']);
+            credit((int)$buyer['id'], $bonus, 'Referral welcome bonus');
+            credit((int)$buyer['referred_by'], $bonus, 'Referral bonus for ' . $buyer['name']);
             q('UPDATE users SET referral_paid=1 WHERE id=?', [$buyer['id']]);
         }
         audit($u, "Approved order #$id");
@@ -549,6 +568,79 @@ case 'password_reset':
     q('UPDATE users SET pass=? WHERE id=?', [password_hash($pass, PASSWORD_DEFAULT), $t['id']]);
     q('DELETE FROM sessions WHERE user_id=?', [$t['id']]);
     audit($u, "Reset password for {$t['name']}"); out(['ok' => true]);
+
+case 'cfg_save':
+    $u = owner(); $c = cfg();
+    $c['name'] = str('name', 30); $c['tagline'] = str('tagline', 90, false); $c['notice'] = str('notice', 160, false);
+    $color = strtolower(str('color', 7));
+    if (!preg_match('/^#[0-9a-f]{6}$/', $color)) fail('Pick a colour');
+    $c['color'] = $color;
+    $c['support'] = str('support', 100, false); $c['privacy'] = str('privacy', 8000, false); $c['terms'] = str('terms', 8000, false);
+    $c['per_coin'] = num('per_coin'); $c['referral'] = num('referral'); $c['min_redeem'] = num('min_redeem');
+    if ($c['per_coin'] < 10 || $c['per_coin'] > 100000) fail('Spend per coin must be ₹10 or more');
+    if ($c['referral'] < 0 || $c['referral'] > 1000) fail('Referral bonus must be 0 to 1000');
+    if ($c['min_redeem'] < 1 || $c['min_redeem'] > 100000) fail('Check the minimum redeem');
+    $c['show_flash'] = empty($in['show_flash']) ? 0 : 1; $c['show_promo'] = empty($in['show_promo']) ? 0 : 1;
+    $cats = [];
+    foreach (is_array($in['categories'] ?? null) ? $in['categories'] : [] as $x) {
+        $n = trim((string)($x[0] ?? '')); $e = trim((string)($x[1] ?? ''));
+        if ($n !== '' && strlen($n) <= 40 && strlen($e) <= 16 && !preg_match('/[<>"\\]/', $n . $e)) $cats[] = [$n, $e ?: '🛍️'];
+    }
+    $c['categories'] = array_slice($cats, 0, 60);
+    $extra = [];
+    foreach (is_array($in['platforms'] ?? null) ? $in['platforms'] : [] as $p) {
+        $p = trim((string)$p);
+        if (preg_match('/^[A-Za-z0-9][A-Za-z0-9 .&-]{1,29}$/', $p) && !in_array($p, PLATFORMS, true)) $extra[] = $p;
+    }
+    $c['platforms'] = array_slice(array_values(array_unique($extra)), 0, 20);
+    q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', ['cfg', json_encode($c, JSON_UNESCAPED_UNICODE)]);
+    audit($u, 'Updated app settings'); out(['ok' => true]);
+
+case 'sample_load':
+    $u = owner();
+    $s = json_decode((string)file_get_contents(__DIR__ . '/samples.json'), true);
+    tx(function () use ($s, $u) {
+        if (val('SELECT COUNT(*) FROM deals WHERE sample=1')) fail('Sample data is already loaded');
+        foreach ($s['deals'] as $d) q("INSERT INTO deals(title,platform,category,mrp,price,url,image,refund,flash,return_days,status,created_by,created,emoji,sample) VALUES(?,?,?,?,?,?,'',?,?,7,'live',?,?,?,1)",
+            [$d['title'], $d['platform'], $d['category'], $d['mrp'], $d['price'], $d['url'], $d['refund'], $d['flash'], $u['id'], time(), $d['emoji']]);
+        foreach ($s['ads'] as $a) q("INSERT INTO ads(brand,text,url,category,contact,status,created,sample) VALUES(?,?,'',?,'Sample','live',?,1)", [$a['brand'], $a['text'], $a['category'], time()]);
+        foreach ($s['campaigns'] as $c) q('INSERT INTO campaigns(brand,title,pay,created,sample) VALUES(?,?,?,?,1)', [$c['brand'], $c['title'], $c['pay'], time()]);
+        audit($u, 'Loaded sample data');
+    });
+    out(['ok' => true]);
+
+case 'sample_remove':
+    $u = owner();
+    foreach (['deals', 'ads', 'campaigns'] as $t) q("DELETE FROM $t WHERE sample=1");
+    audit($u, 'Removed sample data'); out(['ok' => true]);
+
+case 'ad_save':
+    $u = need('ads'); $id = num('id');
+    $brand = str('brand', 40); $text = str('text', 80); $url = link_url('url', false); $cat = str('category', 40);
+    $img = save_image('image_data', 'p', false);
+    if ($id) q('UPDATE ads SET brand=?, text=?, url=?, category=?, image=CASE WHEN ?<>\'\' THEN ? ELSE image END, sample=0 WHERE id=?', [$brand, $text, $url, $cat, $img, $img, $id]);
+    else q("INSERT INTO ads(brand,text,url,category,contact,status,created,image) VALUES(?,?,?,?,'Added by team','live',?,?)", [$brand, $text, $url, $cat, time(), $img]);
+    audit($u, "Saved banner: $brand"); out(['ok' => true]);
+
+case 'ad_delete':
+    $u = need('ads'); q('DELETE FROM ads WHERE id=?', [num('id')]); audit($u, 'Deleted banner #' . num('id')); out(['ok' => true]);
+
+case 'users':
+    owner(); $s = '%' . str('search', 80, false) . '%';
+    out(['users' => rows('SELECT u.id,u.name,u.login,u.role,u.blocked,u.created,(SELECT COALESCE(SUM(n),0) FROM ledger WHERE user_id=u.id) AS coins,(SELECT COUNT(*) FROM orders WHERE user_id=u.id) AS orders FROM users u WHERE u.name LIKE ? OR u.login LIKE ? ORDER BY u.id DESC LIMIT 200', [$s, $s])]);
+
+case 'user_block':
+    $u = owner(); $id = num('id');
+    $t = row('SELECT * FROM users WHERE id=?', [$id]); if (!$t) fail('No such account');
+    if ($t['role'] === 'owner') fail('The owner cannot be blocked');
+    $b = empty($in['block']) ? 0 : 1;
+    q('UPDATE users SET blocked=? WHERE id=?', [$b, $id]);
+    if ($b) q('DELETE FROM sessions WHERE user_id=?', [$id]);
+    audit($u, ($b ? 'Blocked ' : 'Unblocked ') . $t['name']); out(['ok' => true]);
+
+case 'orders_all':
+    need('claims');
+    out(['orders' => rows('SELECT o.id,o.title,o.platform,o.paid,o.status,o.coins,o.utr,o.order_ref,o.created,u.name,u.login FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.id DESC LIMIT 300')]);
 
 default:
     fail('Unknown request', 404);
