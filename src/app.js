@@ -1,4 +1,4 @@
-const SERVER='https://loving-indigo-turtle-16.hostingersite.com/perkpop/';
+const SERVER='https://perkpop.mightyfit.in/';
 const APK=location.protocol==='file:';
 const API=(APK?SERVER:'')+'api.php';
 const $=s=>document.querySelector(s);
