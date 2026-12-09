@@ -1,4 +1,4 @@
-const SERVER='https://perkpop.mightyfit.in/';
+const SERVER='https://yatii.mightyfit.in/';
 if(location.protocol==='http:'&&!/^(localhost|127\.)/.test(location.hostname))location.replace('https:'+location.href.slice(5));
 const APK=location.protocol==='file:';
 const API=(APK?SERVER:'')+'api.php';
