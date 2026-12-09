@@ -1,5 +1,5 @@
 <?php
-// PerkPop API. All data lives outside the web root; no passwords or keys are stored in this file.
+// Yatii API. All data lives outside the web root; no passwords or keys are stored in this file.
 declare(strict_types=1);
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Headers: Content-Type, X-Token');
@@ -141,7 +141,7 @@ function tx(callable $f) {
 function setting(string $k): string { return (string)(val('SELECT v FROM settings WHERE k=?', [$k]) ?: ''); }
 // Everything the owner can customise. Public: sent to every visitor with the feed.
 function cfg(): array {
-    $d = ['name' => 'PerkPop', 'tagline' => 'Deals, coins and creator collabs in one app', 'notice' => '', 'color' => '#5b2ee5', 'support' => '',
+    $d = ['name' => 'Yatii', 'tagline' => 'Deals, coins and creator collabs in one app', 'notice' => '', 'color' => '#5b2ee5', 'support' => '',
         'privacy' => '', 'terms' => '', 'per_coin' => 100, 'referral' => 100, 'min_redeem' => 100, 'categories' => [], 'platforms' => [], 'show_flash' => 1, 'show_promo' => 1];
     $saved = json_decode(setting('cfg') ?: '{}', true);
     return array_merge($d, is_array($saved) ? $saved : []);
@@ -189,7 +189,7 @@ function send_mail(string $to, string $subject, string $text): string {
     };
     $domain = substr(strrchr($user, '@'), 1);
     $msg = implode("\r\n", ['Date: ' . date('r'), 'Message-ID: <' . bin2hex(random_bytes(12)) . '@' . $domain . '>',
-        'From: PerkPop <' . $user . '>', 'To: <' . $to . '>', 'Subject: ' . $subject,
+        'From: Yatii <' . $user . '>', 'To: <' . $to . '>', 'Subject: ' . $subject,
         'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8', '', $text, '.']);
     $err = $say(null, '220', 'Mail server refused')
         ?: $say('EHLO ' . $domain, '250', 'Mail server refused')
@@ -218,7 +218,7 @@ function issue_email_otp(string $email, bool $explain = false): void {
     throttle('mailall', 100);
     $code = (string)random_int(100000, 999999);
     q('INSERT OR REPLACE INTO otps(phone,hash,exp,tries) VALUES(?,?,?,0)', [$email, password_hash($code, PASSWORD_DEFAULT), time() + 300]);
-    $err = send_mail($email, 'Your PerkPop login code', "Your PerkPop login code is $code\r\n\r\nIt works for 5 minutes. Do not share it with anyone.\r\nIf you did not ask for it, ignore this email.");
+    $err = send_mail($email, 'Your Yatii login code', "Your Yatii login code is $code\r\n\r\nIt works for 5 minutes. Do not share it with anyone.\r\nIf you did not ask for it, ignore this email.");
     if ($err !== '') fail($explain ? $err : 'Could not send the email. Try again later.', 502);
 }
 function issue_otp(string $phone): void {

@@ -13,10 +13,10 @@ const GRAD=['#ffe3ea,#ffc9d6','#e7e0ff,#d3c6ff','#dff7ec,#bff0d9','#fff0cc,#ffe1
 const ADC=['#5b2ee5,#a855f7','#be123c,#f43f5e','#7c2d12,#c2410c','#0f766e,#0e7490'];
 const BASE_CATS=[['Mobiles','📱'],['Electronics','🎧'],['Laptops','💻'],['TV & Appliances','📺'],["Men's Fashion",'👔'],["Women's Fashion",'👗'],['Kids & Baby','🧸'],['Footwear','👟'],['Beauty','💄'],['Health','💊'],['Grocery','🛒'],['Home & Kitchen','🍳'],['Furniture','🛋️'],['Toys','🪀'],['Books','📚'],['Sports','🏏'],['Automotive','🏍️'],['Jewellery','💍'],['Bags & Luggage','🧳'],['Watches','⌚'],['Pet Supplies','🐶'],['Stationery','✏️'],['Garden & Tools','🪴'],['Music','🎸'],['Gaming','🎮'],['Travel','✈️'],['Food & Dining','🍕'],['Recharge & Bills','⚡']];
 let CATS=BASE_CATS,PLAT=BASE_PLAT,allUsers=[],allOrders=[];
-const CFG0={name:'PerkPop',tagline:'Deals, coins and creator collabs in one app',notice:'',color:'#5b2ee5',support:'',privacy:'',terms:'',per_coin:100,referral:100,min_redeem:100,categories:[],platforms:[],show_flash:1,show_promo:1};
+const CFG0={name:'Yatii',tagline:'Deals, coins and creator collabs in one app',notice:'',color:'#5b2ee5',support:'',privacy:'',terms:'',per_coin:100,referral:100,min_redeem:100,categories:[],platforms:[],show_flash:1,show_promo:1};
 let C=CFG0;
 function applyCfg(){C={...CFG0,...(feed.cfg||{})};CATS=C.categories.length?C.categories:BASE_CATS;PLAT={...BASE_PLAT};C.platforms.forEach(p=>PLAT[p]='#5b2ee5');document.documentElement.style.setProperty('--p',C.color);document.title=C.name}
-const logo=()=>C.name==='PerkPop'?'Perk<em>Pop</em>':esc(C.name);
+const logo=()=>C.name==='Yatii'?'Yat<em>ii</em>':esc(C.name);
 const PL={create:'Create deals',publish:'Publish without approval',edit:'Edit deals',del:'Delete deals',claims:'Verify orders and payouts',ads:'Manage ads and campaigns'};
 
 const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{v==null?localStorage.removeItem(k):localStorage.setItem(k,v)}catch(e){}}};

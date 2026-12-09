@@ -10,15 +10,15 @@ for sub,rg in ranges.items():
         faces+=f"@font-face{{font-family:PJ;font-weight:{w};src:url(data:font/woff2;base64,{b}) format('woff2');unicode-range:{rg}}}\n"
 css=open('style.css').read(); js=open('app.js').read()
 body=f'<div id="wrap"><main id="app"></main></div><nav id="nav" hidden></nav><div id="toast" role="status"></div>\n<script>\n{js}\n</script>'
-head='<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PerkPop</title>'
+head='<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Yatii</title>'
 os.makedirs('android/assets',exist_ok=True)
 def doc(extra='',tail=''):
     return f'<!doctype html><html lang="en"><head>{head}{extra}<style>{faces}{css}</style></head><body>{body}{tail}</body></html>'
 open('android/assets/index.html','w').write(doc())
 open('../index.html','w').write(doc('<link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#5b2ee5"><link rel="apple-touch-icon" href="icon-192.png">',
  "<script>if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js')</script>"))
-json.dump({"name":"PerkPop","short_name":"PerkPop","start_url":"./","display":"standalone","background_color":"#3b17b0","theme_color":"#5b2ee5","icons":[{"src":f"icon-{s}.png","sizes":f"{s}x{s}","type":"image/png"} for s in (192,512)]},open('../manifest.webmanifest','w'))
-open('../sw.js','w').write("""const C='perkpop-v7';
+json.dump({"name":"Yatii","short_name":"Yatii","start_url":"./","display":"standalone","background_color":"#3b17b0","theme_color":"#5b2ee5","icons":[{"src":f"icon-{s}.png","sizes":f"{s}x{s}","type":"image/png"} for s in (192,512)]},open('../manifest.webmanifest','w'))
+open('../sw.js','w').write("""const C='perkpop-v8';
 self.addEventListener('install',e=>e.waitUntil(caches.open(C).then(c=>c.addAll(['./','index.html']))));
 self.addEventListener('fetch',e=>{if(e.request.method!=='GET'||e.request.url.includes('api.php'))return;e.respondWith(fetch(e.request).then(r=>{const k=r.clone();caches.open(C).then(c=>c.put(e.request,k));return r}).catch(()=>caches.match(e.request)))});
 """)

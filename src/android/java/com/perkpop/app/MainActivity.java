@@ -24,7 +24,7 @@ public class MainActivity extends Activity {
         s.setAllowFileAccessFromFileURLs(false);
         s.setAllowUniversalAccessFromFileURLs(false);
         web.setWebViewClient(new WebViewClient() {
-            // Seller links open in the phone's browser or shopping app, never inside PerkPop.
+            // Seller links open in the phone's browser or shopping app, never inside Yatii.
             @Override
             @SuppressWarnings("deprecation")
             public boolean shouldOverrideUrlLoading(WebView v, String url) {
