@@ -667,6 +667,51 @@ case 'user_block':
     if ($b) q('DELETE FROM sessions WHERE user_id=?', [$id]);
     audit($u, ($b ? 'Blocked ' : 'Unblocked ') . $t['name']); out(['ok' => true]);
 
+case 'report':
+    owner();
+    $t = str('type', 12);
+    $ist = fn($ts) => $ts ? (new DateTime('@' . (int)$ts))->setTimezone(new DateTimeZone('Asia/Kolkata'))->format('Y-m-d H:i') : '';
+    $sets = [
+        'orders' => ['SELECT o.id,o.created,o.ordered_on,u.name,u.login,o.platform,o.title,o.order_ref,o.paid,o.amount AS refund_amount,o.refund AS refund_deal,o.status,o.delivered_on,o.coins,o.upi,o.utr,o.note,(o.order_shot<>\'\') AS order_screenshot,(o.delivery_shot<>\'\') AS delivery_screenshot,(o.review_shot<>\'\') AS review_screenshot FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.id', ['created']],
+        'users' => ['SELECT u.id,u.created,u.name,u.login,u.role,u.blocked,u.refcode,(SELECT name FROM users r WHERE r.id=u.referred_by) AS referred_by,(SELECT COUNT(*) FROM orders o WHERE o.user_id=u.id) AS orders,(SELECT COALESCE(SUM(paid),0) FROM orders o WHERE o.user_id=u.id AND o.status<>\'rejected\') AS spent,(SELECT COALESCE(SUM(n),0) FROM ledger l WHERE l.user_id=u.id) AS coins FROM users u ORDER BY u.id', ['created']],
+        'redemptions' => ['SELECT r.id,r.created,u.name,u.login,r.coins,r.upi,r.status,r.utr FROM redemptions r JOIN users u ON u.id=r.user_id ORDER BY r.id', ['created']],
+        'coins' => ['SELECT l.id,l.created,u.name,u.login,l.n AS coins,l.why FROM ledger l JOIN users u ON u.id=l.user_id ORDER BY l.id', ['created']],
+        'deals' => ['SELECT id,created,platform,category,title,mrp,price,refund,return_days,status,sample FROM deals ORDER BY id', ['created']],
+    ];
+    $csv = function (string $name) use ($sets, $ist): string {
+        [$sql, $dates] = $sets[$name];
+        $rs = rows($sql); $f = fopen('php://temp', 'r+');
+        fwrite($f, "\xEF\xBB\xBF");
+        if ($rs) fputcsv($f, array_keys($rs[0]), ',', '"', '');
+        foreach ($rs as $r) {
+            foreach ($r as $k => $v) {
+                if (in_array($k, $dates, true)) $v = $ist($v);
+                if (is_string($v) && $v !== '' && strpos("=+-@\t\r", $v[0]) !== false) $v = "'" . $v;
+                $r[$k] = $v;
+            }
+            fputcsv($f, $r, ',', '"', '');
+        }
+        rewind($f); $x = stream_get_contents($f); fclose($f); return $x;
+    };
+    if ($t === 'summary') {
+        out(['users' => (int)val('SELECT COUNT(*) FROM users'), 'orders' => (int)val('SELECT COUNT(*) FROM orders'),
+            'pending' => (int)val("SELECT COUNT(*) FROM orders WHERE status IN ('awaiting_delivery','review')"),
+            'spent' => (int)val("SELECT COALESCE(SUM(paid),0) FROM orders WHERE status<>'rejected'"),
+            'refunded' => (int)val("SELECT COALESCE(SUM(amount),0) FROM orders WHERE status='paid'"),
+            'coins' => (int)val('SELECT COALESCE(SUM(n),0) FROM ledger'),
+            'redeem_pending' => (int)val("SELECT COUNT(*) FROM redemptions WHERE status='pending'")]);
+    }
+    $stamp = (new DateTime('now', new DateTimeZone('Asia/Kolkata')))->format('Y-m-d');
+    if ($t === 'all') {
+        $tmp = tempnam(sys_get_temp_dir(), 'yr'); $z = new ZipArchive();
+        if ($z->open($tmp, ZipArchive::OVERWRITE) !== true) fail('Could not build the file');
+        foreach (array_keys($sets) as $n) $z->addFromString("yatii-$n-$stamp.csv", $csv($n));
+        $z->close(); $b = file_get_contents($tmp); @unlink($tmp);
+        out(['name' => "yatii-reports-$stamp.zip", 'mime' => 'application/zip', 'data' => base64_encode($b)]);
+    }
+    if (!isset($sets[$t])) fail('Unknown report');
+    out(['name' => "yatii-$t-$stamp.csv", 'mime' => 'text/csv', 'data' => base64_encode($csv($t))]);
+
 case 'orders_all':
     need('claims');
     out(['orders' => rows('SELECT o.id,o.title,o.platform,o.paid,o.status,o.coins,o.utr,o.order_ref,o.created,u.name,u.login FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.id DESC LIMIT 300')]);
