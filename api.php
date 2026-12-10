@@ -50,7 +50,7 @@ function db(): PDO {
     ");
     if (!in_array('verified', array_column($p->query('PRAGMA table_info(users)')->fetchAll(), 'name'), true)) $p->exec('ALTER TABLE users ADD COLUMN verified INTEGER DEFAULT 0');
     foreach (['users' => ['blocked INTEGER DEFAULT 0'], 'deals' => ["about TEXT DEFAULT ''", "emoji TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'],
-        'ads' => ["image TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'], 'campaigns' => ['sample INTEGER DEFAULT 0'], 'orders' => ["ordered_on TEXT DEFAULT ''"]] as $table => $cols) {
+        'ads' => ["image TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'], 'campaigns' => ['sample INTEGER DEFAULT 0'], 'orders' => ["ordered_on TEXT DEFAULT ''", "review_shot TEXT DEFAULT ''"]] as $table => $cols) {
         $have = array_column($p->query("PRAGMA table_info($table)")->fetchAll(), 'name');
         foreach ($cols as $c) if (!in_array(strtok($c, ' '), $have, true)) $p->exec("ALTER TABLE $table ADD COLUMN $c");
     }
@@ -380,7 +380,7 @@ case 'logout':
 case 'mine':
     $u = me(); $id = $u['id'];
     out(['user' => public_user($u),
-        'orders' => rows('SELECT id,deal_id,title,platform,paid,amount,refund,order_ref,ordered_on,delivered_on,return_days,status,note,coins,utr,created,(delivery_shot<>\'\') AS has_delivery FROM orders WHERE user_id=? ORDER BY id DESC', [$id]),
+        'orders' => rows('SELECT id,deal_id,title,platform,paid,amount,refund,order_ref,ordered_on,delivered_on,return_days,status,note,coins,utr,created,(delivery_shot<>\'\') AS has_delivery,(review_shot<>\'\') AS has_review FROM orders WHERE user_id=? ORDER BY id DESC', [$id]),
         'ledger' => rows('SELECT n,why,created FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 100', [$id]),
         'redemptions' => rows('SELECT coins,upi,status,utr,created FROM redemptions WHERE user_id=? ORDER BY id DESC LIMIT 50', [$id]),
         'applications' => rows('SELECT campaign_id,status FROM applications WHERE user_id=?', [$id])]);
@@ -390,7 +390,6 @@ case 'order_add':
     $d = row("SELECT * FROM deals WHERE id=? AND status='live'", [num('deal_id')]);
     if (!$d) fail('This deal is no longer available');
     if ($d['sample']) fail('This is a sample deal. Orders cannot be added.');
-    if ($d['platform'] === 'Amazon') fail('Amazon deals do not carry rewards');
     $ref = strtoupper(str('order_ref', 50)); $paid = num('paid');
     if ($paid < 1 || $paid > 10000000) fail('Enter the amount you paid');
     if (val("SELECT COUNT(*) FROM orders WHERE platform=? AND order_ref=? AND status<>'rejected'", [$d['platform'], $ref])) fail('This order ID has already been submitted');
@@ -413,6 +412,15 @@ case 'order_delivered':
     if (!$dt || $dt->format('Y-m-d') !== $day || $dt->getTimestamp() > time()) fail('Enter the date it was delivered');
     $shot = save_image('delivery_shot', 'd', true);
     q("UPDATE orders SET delivery_shot=?, delivered_on=?, status='review' WHERE id=?", [$shot, $day, $o['id']]);
+    out(['ok' => true]);
+
+case 'order_review':
+    // Optional record of the customer's own review. It never affects the refund or coins.
+    $u = me();
+    $o = row("SELECT * FROM orders WHERE id=? AND user_id=? AND status IN ('review','approved','paid')", [num('order_id'), $u['id']]);
+    if (!$o) fail('Order not found');
+    $shot = save_image('review_shot', 'r', true);
+    q('UPDATE orders SET review_shot=? WHERE id=?', [$shot, $o['id']]);
     out(['ok' => true]);
 
 case 'redeem':
@@ -468,7 +476,7 @@ case 'deal_save':
     $mrp = num('mrp'); $price = num('price');
     if ($price < 1 || $mrp < $price || $mrp > 10000000) fail('Check the MRP and deal price');
     $url = link_url('url', true);
-    $refund = ($platform !== 'Amazon' && !empty($in['refund'])) ? 1 : 0;
+    $refund = !empty($in['refund']) ? 1 : 0;
     $days = max(0, min(60, num('return_days')));
     // Anyone without publish rights sends new and edited deals back for approval.
     $status = can($u, 'publish') ? 'live' : 'pending';
@@ -516,9 +524,9 @@ case 'deal_delete':
 
 case 'proof':
     need('claims');
-    $o = row('SELECT order_shot,delivery_shot FROM orders WHERE id=?', [num('order_id')]); if (!$o) fail('Not found', 404);
+    $o = row('SELECT order_shot,delivery_shot,review_shot FROM orders WHERE id=?', [num('order_id')]); if (!$o) fail('Not found', 404);
     $r = [];
-    foreach ([$o['order_shot'], $o['delivery_shot']] as $f) if ($f && is_file(data_dir() . "/uploads/$f")) $r[] = 'data:image/jpeg;base64,' . base64_encode(file_get_contents(data_dir() . "/uploads/$f"));
+    foreach ([$o['order_shot'], $o['delivery_shot'], $o['review_shot']] as $f) if ($f && is_file(data_dir() . "/uploads/$f")) $r[] = 'data:image/jpeg;base64,' . base64_encode(file_get_contents(data_dir() . "/uploads/$f"));
     out(['images' => $r]);
 
 case 'claim_decide':
