@@ -50,7 +50,7 @@ function db(): PDO {
     ");
     if (!in_array('verified', array_column($p->query('PRAGMA table_info(users)')->fetchAll(), 'name'), true)) $p->exec('ALTER TABLE users ADD COLUMN verified INTEGER DEFAULT 0');
     foreach (['users' => ['blocked INTEGER DEFAULT 0'], 'deals' => ["about TEXT DEFAULT ''", "emoji TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'],
-        'ads' => ["image TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'], 'campaigns' => ['sample INTEGER DEFAULT 0']] as $table => $cols) {
+        'ads' => ["image TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'], 'campaigns' => ['sample INTEGER DEFAULT 0'], 'orders' => ["ordered_on TEXT DEFAULT ''"]] as $table => $cols) {
         $have = array_column($p->query("PRAGMA table_info($table)")->fetchAll(), 'name');
         foreach ($cols as $c) if (!in_array(strtok($c, ' '), $have, true)) $p->exec("ALTER TABLE $table ADD COLUMN $c");
     }
@@ -99,6 +99,64 @@ function save_image(string $k, string $prefix, bool $required): string {
     return $name;
 }
 
+// Reads a product page and returns its title, description, price and photo. Only public web addresses are allowed.
+function safe_get(string $url, int $max, bool $img = false): ?string {
+    for ($hop = 0; $hop < 4; $hop++) {
+        $p = parse_url($url);
+        if (!$p || !in_array(strtolower($p['scheme'] ?? ''), ['http', 'https'], true) || empty($p['host'])) return null;
+        $host = $p['host']; $port = $p['port'] ?? (strtolower($p['scheme']) === 'https' ? 443 : 80);
+        $ips = filter_var($host, FILTER_VALIDATE_IP) ? [$host] : (gethostbynamel($host) ?: []);
+        if (!$ips) return null;
+        if (!getenv('PERKPOP_ALLOW_LOCAL')) foreach ($ips as $ip) if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) return null;
+        $c = curl_init($url); $body = ''; $loc = ''; $ctype = '';
+        curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => false, CURLOPT_TIMEOUT => 12, CURLOPT_CONNECTTIMEOUT => 6, CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_RESOLVE => [$host . ':' . $port . ':' . $ips[0]], CURLOPT_ENCODING => '',
+            CURLOPT_USERAGENT => 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36',
+            CURLOPT_HTTPHEADER => ['Accept-Language: en-IN,en;q=0.9', 'Accept: ' . ($img ? 'image/*' : 'text/html,application/xhtml+xml')],
+            CURLOPT_HEADERFUNCTION => function ($c, $h) use (&$loc, &$ctype) {
+                if (stripos($h, 'location:') === 0) $loc = trim(substr($h, 9));
+                if (stripos($h, 'content-type:') === 0) $ctype = strtolower(trim(substr($h, 13)));
+                return strlen($h);
+            },
+            CURLOPT_WRITEFUNCTION => function ($c, $d) use (&$body, $max) { $body .= $d; return strlen($body) > $max ? 0 : strlen($d); }]);
+        curl_exec($c); $http = curl_getinfo($c, CURLINFO_HTTP_CODE); curl_close($c);
+        if ($http >= 300 && $http < 400 && $loc !== '') {
+            if (!preg_match('~^https?://~i', $loc)) $loc = $p['scheme'] . '://' . $p['host'] . (isset($p['port']) ? ':' . $p['port'] : '') . ($loc[0] === '/' ? '' : '/') . $loc;
+            $url = $loc; continue;
+        }
+        if ($http !== 200 || $body === '') return null;
+        if ($img && !str_starts_with($ctype, 'image/')) return null;
+        return $body;
+    }
+    return null;
+}
+function meta_of(string $html): array {
+    $r = [];
+    if (preg_match_all('~<meta\s[^>]*>~i', $html, $m)) foreach ($m[0] as $tag) {
+        if (!preg_match('~(?:property|name|itemprop)\s*=\s*["\']([^"\']+)["\']~i', $tag, $k) || !preg_match('~content\s*=\s*(["\'])(.*?)\1~is', $tag, $v)) continue;
+        $r[strtolower($k[1])] ??= trim(html_entity_decode($v[2], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    }
+    $t = ['title' => $r['og:title'] ?? $r['twitter:title'] ?? '', 'about' => $r['og:description'] ?? $r['description'] ?? $r['twitter:description'] ?? '',
+        'image' => $r['og:image'] ?? $r['twitter:image'] ?? '', 'price' => $r['product:price:amount'] ?? $r['og:price:amount'] ?? ''];
+    if (preg_match_all('~<script[^>]+application/ld\+json[^>]*>(.*?)</script>~is', $html, $js)) foreach ($js[1] as $raw) {
+        $j = json_decode(trim($raw), true); if (!is_array($j)) continue;
+        $stack = isset($j['@graph']) ? $j['@graph'] : (array_is_list($j) ? $j : [$j]);
+        foreach ($stack as $n) {
+            if (!is_array($n)) continue;
+            $ty = $n['@type'] ?? ''; if (is_array($ty)) $ty = implode(',', $ty);
+            if (stripos((string)$ty, 'Product') === false) continue;
+            if ($t['title'] === '') $t['title'] = (string)($n['name'] ?? '');
+            if ($t['about'] === '') $t['about'] = (string)($n['description'] ?? '');
+            $im = $n['image'] ?? ''; if (is_array($im)) $im = is_string(reset($im)) ? reset($im) : ($im['url'] ?? '');
+            if ($t['image'] === '' && is_string($im)) $t['image'] = $im;
+            $of = $n['offers'] ?? []; if (isset($of[0])) $of = $of[0];
+            if ($t['price'] === '' && is_array($of)) $t['price'] = (string)($of['price'] ?? $of['lowPrice'] ?? '');
+        }
+    }
+    if ($t['title'] === '' && preg_match('~<title[^>]*>(.*?)</title>~is', $html, $m)) $t['title'] = trim(html_entity_decode($m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    return $t;
+}
+
 function me(bool $required = true): ?array {
     $t = $_SERVER['HTTP_X_TOKEN'] ?? '';
     $u = $t ? row('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.thash=? AND s.exp>? AND u.blocked=0', [hash('sha256', $t), time()]) : null;
@@ -117,8 +175,7 @@ function public_user(array $u): array {
 }
 function login_id(): string {
     $l = strtolower(str('login', 120));
-    if (preg_match('/^(\+91)?[6-9]\d{9}$/', $l)) return substr($l, -10);
-    if (!filter_var($l, FILTER_VALIDATE_EMAIL)) fail('Enter a valid email or 10-digit mobile number');
+    if (!filter_var($l, FILTER_VALIDATE_EMAIL)) fail('Enter a valid email address');
     return $l;
 }
 function throttle(string $k, int $max): void {
@@ -147,32 +204,6 @@ function cfg(): array {
     return array_merge($d, is_array($saved) ? $saved : []);
 }
 function platforms(): array { return array_merge(PLATFORMS, cfg()['platforms']); }
-function otp_ready(): bool {
-    $p = setting('sms_provider');
-    return setting('sms_key') !== '' && ($p === '2factor' || ($p === 'msg91' && setting('sms_template') !== ''));
-}
-function mobile(): string {
-    $m = preg_replace('/[\s-]/', '', str('mobile', 16));
-    if (!preg_match('/^(\+?91)?([6-9]\d{9})$/', $m, $x)) fail('Enter a valid 10-digit mobile number');
-    return $x[2];
-}
-function send_sms(string $phone, string $code): bool {
-    $key = setting('sms_key'); $tpl = setting('sms_template'); $base = getenv('PERKPOP_SMS_BASE');
-    if (setting('sms_provider') === 'msg91') {
-        $url = ($base ?: 'https://control.msg91.com') . '/api/v5/otp?' . http_build_query(['template_id' => $tpl, 'mobile' => '91' . $phone, 'otp' => $code, 'otp_expiry' => 5]);
-        $opt = [CURLOPT_POST => true, CURLOPT_POSTFIELDS => '{}', CURLOPT_HTTPHEADER => ['authkey: ' . $key, 'Content-Type: application/json']];
-    } else {
-        $url = ($base ?: 'https://2factor.in') . '/API/V1/' . rawurlencode($key) . '/SMS/+91' . $phone . '/' . $code . ($tpl !== '' ? '/' . rawurlencode($tpl) : '');
-        $opt = [];
-    }
-    $c = curl_init($url);
-    curl_setopt_array($c, $opt + [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15]);
-    $res = curl_exec($c); $http = curl_getinfo($c, CURLINFO_HTTP_CODE); curl_close($c);
-    $j = json_decode((string)$res, true);
-    $ok = $http === 200 && is_array($j) && (strtolower((string)($j['type'] ?? '')) === 'success' || ($j['Status'] ?? '') === 'Success');
-    if (!$ok) error_log('perkpop sms failed: HTTP ' . $http . ' ' . substr(str_replace($key, '***', (string)$res), 0, 200));
-    return $ok;
-}
 function mail_ready(): bool { return setting('mail_host') !== '' && setting('mail_user') !== '' && setting('mail_pass') !== ''; }
 // Sends one plain-text message over SMTP with TLS (port 465). Returns '' on success, otherwise the reason.
 function send_mail(string $to, string $subject, string $text): string {
@@ -207,8 +238,6 @@ function send_mail(string $to, string $subject, string $text): string {
 }
 // The account an OTP is for: an email, or a mobile number (older app versions send "mobile").
 function otp_target(): string {
-    global $in;
-    if (!empty($in['mobile'])) return mobile();
     return login_id();
 }
 function issue_email_otp(string $email, bool $explain = false): void {
@@ -220,16 +249,6 @@ function issue_email_otp(string $email, bool $explain = false): void {
     q('INSERT OR REPLACE INTO otps(phone,hash,exp,tries) VALUES(?,?,?,0)', [$email, password_hash($code, PASSWORD_DEFAULT), time() + 300]);
     $err = send_mail($email, 'Your Yatii login code', "Your Yatii login code is $code\r\n\r\nIt works for 5 minutes. Do not share it with anyone.\r\nIf you did not ask for it, ignore this email.");
     if ($err !== '') fail($explain ? $err : 'Could not send the email. Try again later.', 502);
-}
-function issue_otp(string $phone): void {
-    if (!otp_ready()) fail('Mobile OTP is not switched on yet. Use a password.');
-    throttle('otp:' . $phone, 3);
-    // Caps protect the SMS balance from abuse.
-    throttle('otpip:' . ($_SERVER['REMOTE_ADDR'] ?? ''), 15);
-    throttle('otpall', 200);
-    $code = (string)random_int(100000, 999999);
-    q('INSERT OR REPLACE INTO otps(phone,hash,exp,tries) VALUES(?,?,?,0)', [$phone, password_hash($code, PASSWORD_DEFAULT), time() + 300]);
-    if (!send_sms($phone, $code)) fail('Could not send the SMS. Try again later.', 502);
 }
 
 $a = (string)($_GET['a'] ?? '');
@@ -253,7 +272,6 @@ case 'img': // product photos only; order proofs are never served here
 
 case 'feed':
     out([
-        'otp' => otp_ready(),
         'email_otp' => mail_ready(),
         'cfg' => cfg(),
         'deals' => rows("SELECT id,title,platform,category,mrp,price,url,image,refund,flash,return_days,about,emoji,sample FROM deals WHERE status='live' ORDER BY id DESC LIMIT 1000"),
@@ -292,7 +310,7 @@ case 'login':
 
 case 'otp_send':
     $to = otp_target();
-    if (str_contains($to, '@')) issue_email_otp($to); else issue_otp($to);
+    issue_email_otp($to);
     out(['ok' => true, 'is_new' => !val('SELECT COUNT(*) FROM users WHERE login=?', [$to])]);
 
 case 'otp_verify':
@@ -355,29 +373,6 @@ case 'mail_test':
     if (!str_contains($to, '@')) fail('Enter an email address');
     issue_email_otp($to, true); out(['ok' => true]);
 
-case 'sms_get':
-    owner();
-    out(['provider' => setting('sms_provider') ?: '2factor', 'template' => setting('sms_template'), 'key_saved' => setting('sms_key') !== '']);
-
-case 'sms_save':
-    $u = owner();
-    $provider = str('provider', 10);
-    if (!in_array($provider, ['2factor', 'msg91'], true)) fail('Unknown SMS service');
-    $key = str('key', 200, false); $tpl = str('template', 80, false);
-    if ($provider === 'msg91' && $tpl === '') fail('MSG91 needs a template ID');
-    if ($provider !== setting('sms_provider') && $key === '') fail('Paste the API key for this service');
-    q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', ['sms_provider', $provider]);
-    q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', ['sms_template', $tpl]);
-    if ($key !== '') q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', ['sms_key', $key]);
-    audit($u, 'Updated SMS settings');
-    out(['ok' => true]);
-
-case 'sms_off':
-    $u = owner(); q("DELETE FROM settings WHERE k='sms_key'"); audit($u, 'Switched mobile OTP off'); out(['ok' => true]);
-
-case 'sms_test':
-    owner(); issue_otp(mobile()); out(['ok' => true]);
-
 case 'logout':
     q('DELETE FROM sessions WHERE thash=?', [hash('sha256', $_SERVER['HTTP_X_TOKEN'] ?? '')]);
     out(['ok' => true]);
@@ -385,7 +380,7 @@ case 'logout':
 case 'mine':
     $u = me(); $id = $u['id'];
     out(['user' => public_user($u),
-        'orders' => rows('SELECT id,deal_id,title,platform,paid,amount,refund,order_ref,delivered_on,return_days,status,note,coins,utr,created,(delivery_shot<>\'\') AS has_delivery FROM orders WHERE user_id=? ORDER BY id DESC', [$id]),
+        'orders' => rows('SELECT id,deal_id,title,platform,paid,amount,refund,order_ref,ordered_on,delivered_on,return_days,status,note,coins,utr,created,(delivery_shot<>\'\') AS has_delivery FROM orders WHERE user_id=? ORDER BY id DESC', [$id]),
         'ledger' => rows('SELECT n,why,created FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 100', [$id]),
         'redemptions' => rows('SELECT coins,upi,status,utr,created FROM redemptions WHERE user_id=? ORDER BY id DESC LIMIT 50', [$id]),
         'applications' => rows('SELECT campaign_id,status FROM applications WHERE user_id=?', [$id])]);
@@ -401,9 +396,12 @@ case 'order_add':
     if (val("SELECT COUNT(*) FROM orders WHERE platform=? AND order_ref=? AND status<>'rejected'", [$d['platform'], $ref])) fail('This order ID has already been submitted');
     $refund = (int)$d['refund'];
     $pay_to = $refund ? upi() : '';
+    $od = str('ordered_on', 10);
+    $dt = DateTime::createFromFormat('!Y-m-d', $od, new DateTimeZone('Asia/Kolkata'));
+    if (!$dt || $dt->format('Y-m-d') !== $od || $dt->getTimestamp() > time() || $dt->getTimestamp() < time() - 90 * 86400) fail('Enter the date you placed the order');
     $shot = save_image('order_shot', 'o', true);
-    q('INSERT INTO orders(user_id,deal_id,title,platform,paid,amount,refund,order_ref,order_shot,delivery_shot,delivered_on,return_days,upi,status,note,utr,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-        [$u['id'], $d['id'], $d['title'], $d['platform'], $paid, min($paid, (int)$d['price']), $refund, $ref, $shot, '', '', $d['return_days'], $pay_to, 'awaiting_delivery', '', '', time()]);
+    q('INSERT INTO orders(user_id,deal_id,title,platform,paid,amount,refund,order_ref,order_shot,delivery_shot,delivered_on,return_days,upi,status,note,utr,created,ordered_on) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        [$u['id'], $d['id'], $d['title'], $d['platform'], $paid, min($paid, (int)$d['price']), $refund, $ref, $shot, '', '', $d['return_days'], $pay_to, 'awaiting_delivery', '', '', time(), $od]);
     out(['ok' => true]);
 
 case 'order_delivered':
@@ -486,6 +484,29 @@ case 'deal_save':
     }
     audit($u, ($id ? 'Edited' : 'Created') . " deal: $title");
     out(['ok' => true, 'status' => $status]);
+
+case 'link_fetch':
+    $u = me(); if (!can($u, 'create') && !can($u, 'edit')) fail('You do not have this right', 403);
+    throttle('lf:' . $u['id'], 30);
+    $url = link_url('url', true);
+    $html = safe_get($url, 1500000);
+    if ($html === null) fail('Could not read that page. Some shops block this. Please fill the details by hand.');
+    $t = meta_of($html);
+    $title = mb_substr(preg_replace('/\s+/', ' ', $t['title']), 0, 100);
+    $price = (int)round((float)preg_replace('/[^0-9.]/', '', str_replace(',', '', (string)$t['price'])));
+    $img = '';
+    if ($t['image'] !== '') {
+        $iu = $t['image']; if (str_starts_with($iu, '//')) $iu = 'https:' . $iu;
+        $bin = preg_match('~^https?://~i', $iu) ? safe_get($iu, 4000000, true) : null;
+        if ($bin && function_exists('imagecreatefromstring') && ($im = @imagecreatefromstring($bin))) {
+            $w = imagesx($im); $h = imagesy($im); $sc = min(1, 800 / max($w, $h));
+            $o = imagecreatetruecolor((int)($w * $sc), (int)($h * $sc)); imagefill($o, 0, 0, imagecolorallocate($o, 255, 255, 255));
+            imagecopyresampled($o, $im, 0, 0, 0, 0, (int)($w * $sc), (int)($h * $sc), $w, $h);
+            ob_start(); imagejpeg($o, null, 82); $jpg = ob_get_clean();
+            $img = 'data:image/jpeg;base64,' . base64_encode($jpg);
+        }
+    }
+    out(['title' => $title, 'about' => mb_substr(preg_replace('/\s+/', ' ', $t['about']), 0, 600), 'price' => $price, 'image' => $img]);
 
 case 'deal_approve':
     $u = need('publish'); q("UPDATE deals SET status='live' WHERE id=?", [num('id')]); audit($u, 'Approved deal #' . num('id')); out(['ok' => true]);
