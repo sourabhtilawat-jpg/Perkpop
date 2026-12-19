@@ -49,8 +49,10 @@ function db(): PDO {
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
     ");
     if (!in_array('verified', array_column($p->query('PRAGMA table_info(users)')->fetchAll(), 'name'), true)) $p->exec('ALTER TABLE users ADD COLUMN verified INTEGER DEFAULT 0');
-    foreach (['users' => ['blocked INTEGER DEFAULT 0'], 'deals' => ["about TEXT DEFAULT ''", "emoji TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'],
-        'ads' => ["image TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'], 'campaigns' => ['sample INTEGER DEFAULT 0'], 'orders' => ["ordered_on TEXT DEFAULT ''", "review_shot TEXT DEFAULT ''"]] as $table => $cols) {
+    $pay = ["payout_id TEXT DEFAULT ''", "payout_key TEXT DEFAULT ''", "payout_status TEXT DEFAULT ''", "payout_note TEXT DEFAULT ''"];
+    $p->exec('CREATE TABLE IF NOT EXISTS rzp_events(id TEXT PRIMARY KEY, created INTEGER)');
+    foreach (['users' => ['blocked INTEGER DEFAULT 0', "pay_method TEXT DEFAULT 'upi'", "bank_name TEXT DEFAULT ''", "bank_acc TEXT DEFAULT ''", "bank_ifsc TEXT DEFAULT ''"], 'redemptions' => $pay, 'deals' => ["about TEXT DEFAULT ''", "emoji TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'],
+        'ads' => ["image TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'], 'campaigns' => ['sample INTEGER DEFAULT 0'], 'orders' => array_merge(["ordered_on TEXT DEFAULT ''", "review_shot TEXT DEFAULT ''"], $pay)] as $table => $cols) {
         $have = array_column($p->query("PRAGMA table_info($table)")->fetchAll(), 'name');
         foreach ($cols as $c) if (!in_array(strtok($c, ' '), $have, true)) $p->exec("ALTER TABLE $table ADD COLUMN $c");
     }
@@ -169,9 +171,55 @@ function owner(): array { $u = me(); if ($u['role'] !== 'owner') fail('Only the 
 function audit(array $u, string $what): void { q('INSERT INTO log(user_id,what,created) VALUES(?,?,?)', [$u['id'], $what, time()]); }
 function coins(int $uid): int { return (int)val('SELECT COALESCE(SUM(n),0) FROM ledger WHERE user_id=?', [$uid]); }
 function credit(int $uid, int $n, string $why): void { if ($n) q('INSERT INTO ledger(user_id,n,why,created) VALUES(?,?,?,?)', [$uid, $n, $why, time()]); }
+// ---- Razorpay payouts -------------------------------------------------------------------
+function enc_key(): string {
+    $f = data_dir() . '/enc.key';
+    if (!is_file($f)) { file_put_contents($f, random_bytes(32)); @chmod($f, 0600); }
+    return substr(file_get_contents($f), 0, 32);
+}
+function enc(string $t): string { $iv = random_bytes(12); $c = openssl_encrypt($t, 'aes-256-gcm', enc_key(), OPENSSL_RAW_DATA, $iv, $tag); return base64_encode($iv . $tag . $c); }
+function dec(string $t): string {
+    $b = base64_decode($t, true); if ($b === false || strlen($b) < 29) return '';
+    return (string)openssl_decrypt(substr($b, 28), 'aes-256-gcm', enc_key(), OPENSSL_RAW_DATA, substr($b, 0, 12), substr($b, 12, 16));
+}
+function bank_ready(array $u): bool { return ($u['pay_method'] ?? 'upi') === 'bank' && !empty($u['bank_acc']) && !empty($u['bank_ifsc']) && !empty($u['bank_name']); }
+function pay_to(array $u, bool $needed): string {
+    if (!$needed) return '';
+    if (bank_ready($u)) return 'Bank ••' . substr(dec($u['bank_acc']), -4) . ' ' . $u['bank_ifsc'];
+    return upi();
+}
+function rzp_ready(): bool { return setting('rzp_key') !== '' && setting('rzp_secret') !== '' && setting('rzp_account') !== ''; }
+function rzp_call(string $method, string $path, ?array $body = null, string $idem = ''): array {
+    $c = curl_init((getenv('PERKPOP_RZP_BASE') ?: 'https://api.razorpay.com') . $path);
+    $h = ['Content-Type: application/json'];
+    if ($idem !== '') $h[] = 'X-Payout-Idempotency: ' . $idem;
+    curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 30, CURLOPT_CONNECTTIMEOUT => 10, CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_USERPWD => setting('rzp_key') . ':' . setting('rzp_secret'), CURLOPT_CUSTOMREQUEST => $method, CURLOPT_HTTPHEADER => $h]);
+    if ($body !== null) curl_setopt($c, CURLOPT_POSTFIELDS, json_encode($body));
+    $r = curl_exec($c); $code = (int)curl_getinfo($c, CURLINFO_HTTP_CODE); curl_close($c);
+    return [$code, is_string($r) ? (json_decode($r, true) ?: []) : []];
+}
+function uuid4(): string { $d = random_bytes(16); $d[6] = chr(ord($d[6]) & 0x0f | 0x40); $d[8] = chr(ord($d[8]) & 0x3f | 0x80); return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($d), 4)); }
+// Applies a payout status from Razorpay (a reply, a webhook or a manual check) to the order or cash-out it belongs to.
+function rzp_apply(string $payout_id, string $status, string $utr, string $note, string $only = ''): void {
+    foreach (['orders' => ["status='approved'", 'refund'], 'redemptions' => ["status='requested'", 'cash-out']] as $t => [$open, $label]) {
+        if ($only !== '' && $only !== $t) continue;
+        $r = row("SELECT id,user_id FROM $t WHERE payout_id=?", [$payout_id]); if (!$r) continue;
+        if ($status === 'processed') {
+            q("UPDATE $t SET payout_status='processed', utr=?, status='paid' WHERE id=? AND $open", [$utr, $r['id']]);
+            if (db()->query('SELECT changes()')->fetchColumn()) q('INSERT INTO log(user_id,what,created) VALUES(?,?,?)', [0, "Razorpay paid $label #{$r['id']}", time()]);
+        } elseif (in_array($status, ['failed', 'reversed', 'cancelled', 'rejected'], true)) {
+            q("UPDATE $t SET payout_status=?, payout_note=?, payout_key='' WHERE id=? AND payout_status<>'processed'", [$status, $note, $r['id']]);
+        } else {
+            q("UPDATE $t SET payout_status=? WHERE id=? AND payout_status<>'processed'", [$status, $r['id']]);
+        }
+        return;
+    }
+}
 function public_user(array $u): array {
     return ['id' => (int)$u['id'], 'name' => $u['name'], 'login' => $u['login'], 'role' => $u['role'],
-        'perms' => $u['role'] === 'owner' ? PERMS : (json_decode($u['perms'], true) ?: []), 'refcode' => $u['refcode'], 'coins' => coins((int)$u['id'])];
+        'perms' => $u['role'] === 'owner' ? PERMS : (json_decode($u['perms'], true) ?: []), 'refcode' => $u['refcode'], 'coins' => coins((int)$u['id']),
+        'pay_method' => bank_ready($u) ? 'bank' : 'upi', 'bank_name' => (string)($u['bank_name'] ?? ''), 'bank_ifsc' => (string)($u['bank_ifsc'] ?? ''), 'bank_last4' => bank_ready($u) ? substr(dec($u['bank_acc']), -4) : ''];
 }
 function login_id(): string {
     $l = strtolower(str('login', 120));
@@ -394,7 +442,7 @@ case 'order_add':
     if ($paid < 1 || $paid > 10000000) fail('Enter the amount you paid');
     if (val("SELECT COUNT(*) FROM orders WHERE platform=? AND order_ref=? AND status<>'rejected'", [$d['platform'], $ref])) fail('This order ID has already been submitted');
     $refund = (int)$d['refund'];
-    $pay_to = $refund ? upi() : '';
+    $pay_to = pay_to($u, (bool)$refund);
     $od = str('ordered_on', 10);
     $dt = DateTime::createFromFormat('!Y-m-d', $od, new DateTimeZone('Asia/Kolkata'));
     if (!$dt || $dt->format('Y-m-d') !== $od || $dt->getTimestamp() > time() || $dt->getTimestamp() < time() - 90 * 86400) fail('Enter the date you placed the order');
@@ -423,8 +471,106 @@ case 'order_review':
     q('UPDATE orders SET review_shot=? WHERE id=?', [$shot, $o['id']]);
     out(['ok' => true]);
 
+case 'payout_save':
+    $u = me(); $m = str('method', 4);
+    if ($m === 'upi') { q("UPDATE users SET pay_method='upi' WHERE id=?", [$u['id']]); out(['ok' => true]); }
+    if ($m !== 'bank') fail('Bad request');
+    $name = preg_replace('/\s+/', ' ', str('holder', 60)); $acc = preg_replace('/\s+/', '', str('account', 40, false)); $ifsc = strtoupper(str('ifsc', 11));
+    if (!preg_match('/^[A-Za-z][A-Za-z .\']{1,59}$/', $name)) fail('Enter the account holder name as on the bank account');
+    if (!preg_match('/^[A-Z]{4}0[A-Z0-9]{6}$/', $ifsc)) fail('Enter a valid IFSC code, like HDFC0001234');
+    if ($acc === '' && empty($u['bank_acc'])) fail('Please fill in: account');
+    if ($acc !== '' && !preg_match('/^[0-9]{5,24}$/', $acc)) fail('Enter the bank account number (digits only)');
+    q("UPDATE users SET pay_method='bank', bank_name=?, bank_ifsc=?, bank_acc=? WHERE id=?", [$name, $ifsc, $acc !== '' ? enc($acc) : $u['bank_acc'], $u['id']]);
+    out(['ok' => true]);
+
+case 'rzp_get':
+    owner();
+    out(['key' => setting('rzp_key'), 'secret_saved' => setting('rzp_secret') !== '', 'account' => setting('rzp_account'), 'whsec_saved' => setting('rzp_whsec') !== '', 'max' => (int)(setting('rzp_max') ?: 5000), 'ready' => rzp_ready()]);
+
+case 'rzp_save':
+    $u = owner();
+    $key = str('key', 60); $secret = str('secret', 80, false); $acc = str('account', 30); $wh = str('whsec', 100, false); $max = max(1, min(200000, (int)str('max', 8)));
+    if (!preg_match('/^rzp_(test|live)_[A-Za-z0-9]{8,}$/', $key)) fail('The Key ID should start with rzp_test_ or rzp_live_');
+    if (!preg_match('/^[0-9]{6,20}$/', $acc)) fail('Enter your RazorpayX account number (digits only)');
+    if ($secret === '' && (setting('rzp_secret') === '' || $key !== setting('rzp_key'))) fail('Enter the Key Secret');
+    foreach (['rzp_key' => $key, 'rzp_account' => $acc, 'rzp_max' => (string)$max] as $k => $v) q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', [$k, $v]);
+    if ($secret !== '') q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', ['rzp_secret', $secret]);
+    if ($wh !== '') q('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', ['rzp_whsec', $wh]);
+    audit($u, 'Updated Razorpay settings'); out(['ok' => true]);
+
+case 'rzp_off':
+    $u = owner(); q("DELETE FROM settings WHERE k IN ('rzp_secret','rzp_whsec')"); audit($u, 'Switched Razorpay off'); out(['ok' => true]);
+
+case 'rzp_test':
+    owner(); if (!rzp_ready()) fail('Save your Razorpay details first');
+    [$code, $r] = rzp_call('GET', '/v1/payouts?account_number=' . urlencode(setting('rzp_account')) . '&count=1');
+    if ($code === 0) fail('Could not reach Razorpay from your server');
+    if ($code === 401) fail('Razorpay did not accept the Key ID and Secret');
+    if ($code >= 400) fail('Razorpay said: ' . ($r['error']['description'] ?? "error $code"));
+    out(['ok' => true, 'mode' => strpos(setting('rzp_key'), 'rzp_live_') === 0 ? 'live' : 'test']);
+
+case 'rzp_pay':
+    $u = owner(); if (!rzp_ready()) fail('Set up Razorpay first');
+    $kind = str('kind', 8); $id = num('id');
+    if (!in_array($kind, ['order', 'redeem'], true)) fail('Bad request');
+    $t = $kind === 'order' ? 'orders' : 'redemptions';
+    $att = tx(function () use ($t, $id, $kind) {
+        $r = $kind === 'order' ? row("SELECT * FROM orders WHERE id=? AND status='approved' AND refund=1", [$id]) : row("SELECT * FROM redemptions WHERE id=? AND status='requested'", [$id]);
+        if (!$r) fail('This one is already handled');
+        if (!in_array($r['payout_status'], ['', 'failed', 'unknown', 'reversed', 'cancelled', 'rejected'], true)) fail('A payout is already in progress');
+        $key = $r['payout_status'] === 'unknown' && $r['payout_key'] !== '' ? $r['payout_key'] : uuid4();
+        $n = q("UPDATE $t SET payout_status='starting', payout_key=?, payout_note='' WHERE id=? AND payout_status IN ('','failed','unknown','reversed','cancelled','rejected')", [$key, $id])->rowCount();
+        if (!$n) fail('A payout is already in progress');
+        return [$r, $key];
+    });
+    [$r, $key] = $att;
+    $rupees = $kind === 'order' ? (int)$r['amount'] : (int)$r['coins'];
+    $max = (int)(setting('rzp_max') ?: 5000);
+    $bad = function (string $why) use ($t, $id) { q("UPDATE $t SET payout_status='failed', payout_note=?, payout_key='' WHERE id=?", [$why, $id]); fail($why); };
+    if ($rupees < 1) $bad('Nothing to pay');
+    if ($rupees > $max) $bad("This is above your limit of ₹$max per payout. Raise the limit in Razorpay settings.");
+    $cu = row('SELECT * FROM users WHERE id=?', [$r['user_id']]);
+    if (!$cu) $bad('Customer not found');
+    $contact = ['name' => mb_substr($cu['name'], 0, 50), 'email' => $cu['login'], 'type' => 'customer', 'reference_id' => 'u' . $cu['id']];
+    if (bank_ready($cu)) {
+        $mode = 'IMPS';
+        $fa = ['account_type' => 'bank_account', 'bank_account' => ['name' => $cu['bank_name'], 'ifsc' => $cu['bank_ifsc'], 'account_number' => dec($cu['bank_acc'])], 'contact' => $contact];
+    } else {
+        if (!preg_match('/^[A-Za-z0-9.\-_]{2,}@[A-Za-z][A-Za-z0-9]+$/', (string)$r['upi'])) $bad('This customer has no valid UPI ID. Ask them to add bank details.');
+        $mode = 'UPI';
+        $fa = ['account_type' => 'vpa', 'vpa' => ['address' => $r['upi']], 'contact' => $contact];
+    }
+    [$code, $res] = rzp_call('POST', '/v1/payouts', ['account_number' => setting('rzp_account'), 'amount' => $rupees * 100, 'currency' => 'INR', 'mode' => $mode, 'purpose' => 'payout',
+        'fund_account' => $fa, 'queue_if_low_balance' => false, 'reference_id' => ($kind === 'order' ? 'o' : 'r') . $id, 'narration' => $kind === 'order' ? 'Yatii refund' : 'Yatii coin payout'], $key);
+    if ($code === 0 || $code >= 500) {
+        q("UPDATE $t SET payout_status='unknown' WHERE id=?", [$id]);
+        fail('Razorpay did not answer. Press Check status. If it is not paid, press Pay again: it will not pay twice.');
+    }
+    if ($code >= 400 || empty($res['id'])) $bad('Razorpay said: ' . ($res['error']['description'] ?? "error $code"));
+    q("UPDATE $t SET payout_id=?, payout_status=? WHERE id=?", [$res['id'], $res['status'] ?? 'processing', $id]);
+    rzp_apply($res['id'], (string)($res['status'] ?? 'processing'), (string)($res['utr'] ?? ''), '', $t);
+    audit($u, "Started Razorpay payout of ₹$rupees for $kind #$id");
+    out(['ok' => true, 'status' => $res['status'] ?? 'processing']);
+
+case 'rzp_status':
+    owner(); $kind = str('kind', 8); $id = num('id'); $t = $kind === 'order' ? 'orders' : 'redemptions';
+    $r = row("SELECT payout_id,payout_status FROM $t WHERE id=?", [$id]); if (!$r || $r['payout_id'] === '') fail('No payout started yet');
+    [$code, $res] = rzp_call('GET', '/v1/payouts/' . rawurlencode($r['payout_id']));
+    if ($code !== 200 || empty($res['status'])) fail('Could not check right now');
+    rzp_apply($r['payout_id'], (string)$res['status'], (string)($res['utr'] ?? ''), (string)($res['status_details']['description'] ?? ''), $t);
+    out(['ok' => true, 'status' => $res['status']]);
+
+case 'rzp_webhook':
+    $wh = setting('rzp_whsec'); $sig = $_SERVER['HTTP_X_RAZORPAY_SIGNATURE'] ?? '';
+    if ($wh === '' || !hash_equals(hash_hmac('sha256', (string)$raw, $wh), $sig)) fail('Bad signature', 400);
+    $eid = $_SERVER['HTTP_X_RAZORPAY_EVENT_ID'] ?? '';
+    if ($eid !== '' && !q('INSERT OR IGNORE INTO rzp_events(id,created) VALUES(?,?)', [$eid, time()])->rowCount()) out(['ok' => true]);
+    $e = $in['payload']['payout']['entity'] ?? null;
+    if (is_array($e) && !empty($e['id'])) rzp_apply((string)$e['id'], (string)($e['status'] ?? ''), (string)($e['utr'] ?? ''), (string)($e['status_details']['description'] ?? ''));
+    out(['ok' => true]);
+
 case 'redeem':
-    $u = me(); $to = upi();
+    $u = me(); $to = pay_to($u, true);
     tx(function () use ($u, $to) {
         $c = coins((int)$u['id']);
         $min = (int)cfg()['min_redeem'];
@@ -454,8 +600,9 @@ case 'admin':
     $r = ['stats' => ['users' => (int)val('SELECT COUNT(*) FROM users'), 'deals' => (int)val("SELECT COUNT(*) FROM deals WHERE status='live'"), 'orders' => (int)val('SELECT COUNT(*) FROM orders')]];
     if (can($u, 'create') || can($u, 'edit') || can($u, 'publish') || can($u, 'del')) $r['deals'] = rows('SELECT * FROM deals ORDER BY id DESC LIMIT 1000');
     if (can($u, 'claims')) {
-        $r['claims'] = rows("SELECT o.id,o.title,o.platform,o.paid,o.amount,o.refund,o.order_ref,o.delivered_on,o.return_days,o.upi,o.status,u.name,u.login FROM orders o JOIN users u ON u.id=o.user_id WHERE o.status='review' OR (o.status='approved' AND o.refund=1) ORDER BY o.id");
-        $r['redemptions'] = rows("SELECT r.id,r.coins,r.upi,u.name,u.login FROM redemptions r JOIN users u ON u.id=r.user_id WHERE r.status='requested' ORDER BY r.id");
+        $r['claims'] = rows("SELECT o.id,o.title,o.platform,o.paid,o.amount,o.refund,o.order_ref,o.delivered_on,o.return_days,o.upi,o.status,o.payout_status,o.payout_note,u.name,u.login FROM orders o JOIN users u ON u.id=o.user_id WHERE o.status='review' OR (o.status='approved' AND o.refund=1) ORDER BY o.id");
+        if ($u['role'] === 'owner') $r['rzp'] = ['ready' => rzp_ready(), 'mode' => strpos(setting('rzp_key'), 'rzp_live_') === 0 ? 'live' : 'test', 'max' => (int)(setting('rzp_max') ?: 5000)];
+        $r['redemptions'] = rows("SELECT r.id,r.coins,r.upi,r.payout_status,r.payout_note,u.name,u.login FROM redemptions r JOIN users u ON u.id=r.user_id WHERE r.status='requested' ORDER BY r.id");
     }
     if (can($u, 'ads')) {
         $r['ads'] = rows('SELECT * FROM ads ORDER BY id DESC LIMIT 100');
