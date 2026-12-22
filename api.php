@@ -246,7 +246,7 @@ function tx(callable $f) {
 function setting(string $k): string { return (string)(val('SELECT v FROM settings WHERE k=?', [$k]) ?: ''); }
 // Everything the owner can customise. Public: sent to every visitor with the feed.
 function cfg(): array {
-    $d = ['name' => 'Yatii', 'tagline' => 'Deals, coins and creator collabs in one app', 'notice' => '', 'color' => '#5b2ee5', 'support' => '',
+    $d = ['name' => 'Yatii', 'tagline' => 'Deals, coins and creator collabs in one app', 'notice' => '', 'color' => '#5b2ee5', 'support' => '', 'legal_name' => 'Fitnext Wellness LLP',
         'privacy' => '', 'terms' => '', 'per_coin' => 100, 'referral' => 100, 'min_redeem' => 100, 'categories' => [], 'platforms' => [], 'show_flash' => 1, 'show_promo' => 1];
     $saved = json_decode(setting('cfg') ?: '{}', true);
     return array_merge($d, is_array($saved) ? $saved : []);
@@ -751,7 +751,7 @@ case 'cfg_save':
     $color = strtolower(str('color', 7));
     if (!preg_match('/^#[0-9a-f]{6}$/', $color)) fail('Pick a colour');
     $c['color'] = $color;
-    $c['support'] = str('support', 100, false); $c['privacy'] = str('privacy', 8000, false); $c['terms'] = str('terms', 8000, false);
+    $c['legal_name'] = str('legal_name', 80); $c['support'] = str('support', 100, false); $c['privacy'] = str('privacy', 8000, false); $c['terms'] = str('terms', 8000, false);
     $c['per_coin'] = num('per_coin'); $c['referral'] = num('referral'); $c['min_redeem'] = num('min_redeem');
     if ($c['per_coin'] < 10 || $c['per_coin'] > 100000) fail('Spend per coin must be ₹10 or more');
     if ($c['referral'] < 0 || $c['referral'] > 1000) fail('Referral bonus must be 0 to 1000');
