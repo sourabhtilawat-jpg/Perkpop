@@ -1,4 +1,4 @@
-const C='perkpop-v15';
+const C='perkpop-v16';
 self.addEventListener('install',e=>e.waitUntil(caches.open(C).then(c=>c.addAll(['./','index.html']))));
 self.addEventListener('push',e=>e.waitUntil((async()=>{let d=null;try{const r=await fetch('api.php?a=latest',{cache:'no-store'});d=await r.json()}catch(x){}
 if(!d||!d.id)return self.registration.showNotification('New deal on Yatii',{body:'Tap to see it',tag:'deal',icon:'icon-192.png'});

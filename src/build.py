@@ -18,7 +18,7 @@ open('android/assets/index.html','w').write(doc())
 open('../index.html','w').write(doc('<link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#5b2ee5"><link rel="apple-touch-icon" href="icon-192.png">',
  "<script>if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js')</script>"))
 json.dump({"name":"Yatii","short_name":"Yatii","start_url":"./","display":"standalone","background_color":"#3b17b0","theme_color":"#5b2ee5","icons":[{"src":f"icon-{s}.png","sizes":f"{s}x{s}","type":"image/png"} for s in (192,512)]},open('../manifest.webmanifest','w'))
-open('../sw.js','w').write("""const C='perkpop-v15';
+open('../sw.js','w').write("""const C='perkpop-v16';
 self.addEventListener('install',e=>e.waitUntil(caches.open(C).then(c=>c.addAll(['./','index.html']))));
 self.addEventListener('push',e=>e.waitUntil((async()=>{let d=null;try{const r=await fetch('api.php?a=latest',{cache:'no-store'});d=await r.json()}catch(x){}
 if(!d||!d.id)return self.registration.showNotification('New deal on Yatii',{body:'Tap to see it',tag:'deal',icon:'icon-192.png'});

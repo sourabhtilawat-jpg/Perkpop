@@ -73,3 +73,4 @@ input[type=color]{height:52px;padding:6px!important}
 .legalfoot{text-align:center;font-size:12px;color:#8a84a3;padding:18px 16px 96px;line-height:1.5}.login .legalfoot{padding-bottom:24px}
 
 .dpop{position:fixed;inset:0;background:rgba(20,10,50,.55);display:flex;align-items:center;justify-content:center;z-index:99;padding:20px}.dcard{background:#fff;border-radius:20px;padding:20px;max-width:360px;width:100%;display:grid;gap:10px}.dcard small{color:#5b2ee5;font-weight:700;text-transform:uppercase;letter-spacing:.06em}
+.box.warn{border:1px solid #f0b429;background:#fff8e6}

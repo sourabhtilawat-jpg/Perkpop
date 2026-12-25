@@ -52,7 +52,7 @@ function db(): PDO {
     $pay = ["payout_id TEXT DEFAULT ''", "payout_key TEXT DEFAULT ''", "payout_status TEXT DEFAULT ''", "payout_note TEXT DEFAULT ''"];
     $p->exec('CREATE TABLE IF NOT EXISTS rzp_events(id TEXT PRIMARY KEY, created INTEGER)');
     $p->exec('CREATE TABLE IF NOT EXISTS push_subs(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, endpoint TEXT UNIQUE, created INTEGER)');
-    foreach (['users' => ['blocked INTEGER DEFAULT 0', "pay_method TEXT DEFAULT 'upi'", "bank_name TEXT DEFAULT ''", "bank_acc TEXT DEFAULT ''", "bank_ifsc TEXT DEFAULT ''"], 'redemptions' => $pay, 'deals' => ['notified INTEGER DEFAULT 1', "about TEXT DEFAULT ''", "emoji TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'],
+    foreach (['users' => ['blocked INTEGER DEFAULT 0', "pay_method TEXT DEFAULT 'upi'", "bank_name TEXT DEFAULT ''", "bank_acc TEXT DEFAULT ''", "bank_ifsc TEXT DEFAULT ''"], 'redemptions' => $pay, 'deals' => ['notified INTEGER DEFAULT 1', 'ends INTEGER DEFAULT 0', "about TEXT DEFAULT ''", "emoji TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'],
         'ads' => ["image TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'], 'campaigns' => ['sample INTEGER DEFAULT 0'], 'orders' => array_merge(["ordered_on TEXT DEFAULT ''", "review_shot TEXT DEFAULT ''"], $pay)] as $table => $cols) {
         $have = array_column($p->query("PRAGMA table_info($table)")->fetchAll(), 'name');
         foreach ($cols as $c) if (!in_array(strtok($c, ' '), $have, true)) $p->exec("ALTER TABLE $table ADD COLUMN $c");
@@ -271,6 +271,29 @@ function notify_deal(int $id): void {
     }
     curl_multi_close($mh);
 }
+// Warning signs for the person verifying a claim. They never block anything by themselves.
+function claim_flags(array $o): array {
+    $f = []; $uid = (int)$o['user_id']; $upi = (string)$o['upi'];
+    if ($upi !== '') {
+        $n = (int)val("SELECT COUNT(DISTINCT user_id) FROM (SELECT user_id FROM orders WHERE LOWER(upi)=LOWER(?) UNION SELECT user_id FROM redemptions WHERE LOWER(upi)=LOWER(?)) WHERE user_id<>?", [$upi, $upi, $uid]);
+        if ($n > 0) $f[] = "Same payout ID is used by $n other account" . ($n > 1 ? 's' : '');
+    }
+    if (time() - (int)$o['ucreated'] < 86400) $f[] = 'Account is less than a day old';
+    $w = (int)val('SELECT COUNT(*) FROM orders WHERE user_id=? AND created>?', [$uid, time() - 7 * 86400]);
+    if ($w >= 6) $f[] = "$w orders in the last 7 days";
+    $ref = row('SELECT r.id,r.login FROM users u JOIN users r ON r.id=u.referred_by WHERE u.id=?', [$uid]);
+    if ($ref && $upi !== '' && (int)val('SELECT COUNT(*) FROM orders WHERE user_id=? AND LOWER(upi)=LOWER(?)', [$ref['id'], $upi])) $f[] = 'Same payout ID as the person who referred them';
+    return $f;
+}
+// Keeps one copy of the database per day (last 14 days) outside the public folder.
+function maybe_backup(): void {
+    $dir = data_dir() . '/backups'; $f = $dir . '/perkpop-' . (new DateTime('now', new DateTimeZone('Asia/Kolkata')))->format('Ymd') . '.sqlite';
+    if (is_file($f)) return;
+    @mkdir($dir, 0700, true);
+    try { db()->exec("VACUUM INTO '" . str_replace("'", "''", $f) . "'"); @chmod($f, 0600); } catch (Throwable $e) { @unlink($f); return; }
+    $all = glob($dir . '/perkpop-*.sqlite') ?: []; sort($all);
+    foreach (array_slice($all, 0, max(0, count($all) - 14)) as $old) @unlink($old);
+}
 function public_user(array $u): array {
     return ['id' => (int)$u['id'], 'name' => $u['name'], 'login' => $u['login'], 'role' => $u['role'],
         'perms' => $u['role'] === 'owner' ? PERMS : (json_decode($u['perms'], true) ?: []), 'refcode' => $u['refcode'], 'coins' => coins((int)$u['id']),
@@ -355,6 +378,7 @@ function issue_email_otp(string $email, bool $explain = false): void {
 }
 
 $a = (string)($_GET['a'] ?? '');
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') { try { maybe_backup(); } catch (Throwable $e) { } }
 $ip = $_SERVER['REMOTE_ADDR'] ?? '';
 if ($a !== 'health' && $a !== 'img' && $a !== 'feed' && $a !== 'latest' && ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') fail('Use POST', 405);
 
@@ -377,7 +401,7 @@ case 'feed':
     out([
         'email_otp' => mail_ready(),
         'cfg' => cfg(), 'vapid' => vapid_pub(),
-        'deals' => rows("SELECT id,title,platform,category,mrp,price,url,image,refund,flash,return_days,about,emoji,sample FROM deals WHERE status='live' ORDER BY id DESC LIMIT 1000"),
+        'deals' => rows("SELECT id,title,platform,category,mrp,price,url,image,refund,flash,return_days,about,emoji,sample,ends FROM deals WHERE status='live' AND (ends=0 OR ends>" . time() . ") ORDER BY id DESC LIMIT 1000"),
         'ads' => rows("SELECT id,brand,text,url,category,image FROM ads WHERE status='live' ORDER BY id DESC LIMIT 20"),
         'campaigns' => rows('SELECT id,brand,title,pay FROM campaigns WHERE active=1 ORDER BY id DESC LIMIT 100'),
     ]);
@@ -491,7 +515,7 @@ case 'mine':
 case 'order_add':
     $u = me();
     $d = row("SELECT * FROM deals WHERE id=? AND status='live'", [num('deal_id')]);
-    if (!$d) fail('This deal is no longer available');
+    if (!$d || ((int)$d['ends'] && (int)$d['ends'] < time())) fail('This deal is no longer available');
     if ($d['sample']) fail('This is a sample deal. Orders cannot be added.');
     $ref = strtoupper(str('order_ref', 50)); $paid = num('paid');
     if ($paid < 1 || $paid > 10000000) fail('Enter the amount you paid');
@@ -655,7 +679,9 @@ case 'admin':
     $r = ['stats' => ['users' => (int)val('SELECT COUNT(*) FROM users'), 'deals' => (int)val("SELECT COUNT(*) FROM deals WHERE status='live'"), 'orders' => (int)val('SELECT COUNT(*) FROM orders')]];
     if (can($u, 'create') || can($u, 'edit') || can($u, 'publish') || can($u, 'del')) $r['deals'] = rows('SELECT * FROM deals ORDER BY id DESC LIMIT 1000');
     if (can($u, 'claims')) {
-        $r['claims'] = rows("SELECT o.id,o.title,o.platform,o.paid,o.amount,o.refund,o.order_ref,o.delivered_on,o.return_days,o.upi,o.status,o.payout_status,o.payout_note,u.name,u.login FROM orders o JOIN users u ON u.id=o.user_id WHERE o.status='review' OR (o.status='approved' AND o.refund=1) ORDER BY o.id");
+        $r['claims'] = rows("SELECT o.id,o.user_id,u.created AS ucreated,o.title,o.platform,o.paid,o.amount,o.refund,o.order_ref,o.delivered_on,o.return_days,o.upi,o.status,o.payout_status,o.payout_note,u.name,u.login FROM orders o JOIN users u ON u.id=o.user_id WHERE o.status='review' OR (o.status='approved' AND o.refund=1) ORDER BY o.id");
+        foreach ($r['claims'] as &$cl) $cl['flags'] = claim_flags($cl);
+        unset($cl);
         if ($u['role'] === 'owner') $r['rzp'] = ['ready' => rzp_ready(), 'mode' => strpos(setting('rzp_key'), 'rzp_live_') === 0 ? 'live' : 'test', 'max' => (int)(setting('rzp_max') ?: 5000)];
         $r['redemptions'] = rows("SELECT r.id,r.coins,r.upi,r.payout_status,r.payout_note,u.name,u.login FROM redemptions r JOIN users u ON u.id=r.user_id WHERE r.status='requested' ORDER BY r.id");
     }
@@ -684,14 +710,21 @@ case 'deal_save':
     $status = can($u, 'publish') ? 'live' : 'pending';
     $img = save_image('image_data', 'p', false);
     $about = str('about', 600, false);
+    $ends = 0; $eo = str('ends_on', 10, false);
+    if ($eo !== '') {
+        $dt = DateTime::createFromFormat('!Y-m-d', $eo, new DateTimeZone('Asia/Kolkata'));
+        if (!$dt || $dt->format('Y-m-d') !== $eo) fail('End date is not valid');
+        $ends = $dt->getTimestamp() + 86399;
+        if ($ends < time()) fail('End date is in the past');
+    }
     if ($id) {
         $old = row('SELECT * FROM deals WHERE id=?', [$id]); if (!$old) fail('Deal not found');
-        q('UPDATE deals SET title=?,platform=?,category=?,mrp=?,price=?,url=?,image=?,refund=?,flash=?,return_days=?,status=?,about=?,sample=? WHERE id=?',
-            [$title, $platform, $cat, $mrp, $price, $url, $img ?: $old['image'], $refund, empty($in['flash']) ? 0 : 1, $days, $status, $about, ($old['sample'] && $url === $old['url']) ? 1 : 0, $id]);
+        q('UPDATE deals SET ends=?,title=?,platform=?,category=?,mrp=?,price=?,url=?,image=?,refund=?,flash=?,return_days=?,status=?,about=?,sample=? WHERE id=?',
+            [$ends, $title, $platform, $cat, $mrp, $price, $url, $img ?: $old['image'], $refund, empty($in['flash']) ? 0 : 1, $days, $status, $about, ($old['sample'] && $url === $old['url']) ? 1 : 0, $id]);
         $did = $id;
     } else {
-        q('INSERT INTO deals(title,platform,category,mrp,price,url,image,refund,flash,return_days,status,created_by,created,about,notified) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)',
-            [$title, $platform, $cat, $mrp, $price, $url, $img, $refund, empty($in['flash']) ? 0 : 1, $days, $status, $u['id'], time(), $about]);
+        q('INSERT INTO deals(ends,title,platform,category,mrp,price,url,image,refund,flash,return_days,status,created_by,created,about,notified) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)',
+            [$ends, $title, $platform, $cat, $mrp, $price, $url, $img, $refund, empty($in['flash']) ? 0 : 1, $days, $status, $u['id'], time(), $about]);
         $did = (int)db()->lastInsertId();
     }
     if ($status === 'live') register_shutdown_function('notify_deal', $did);
@@ -722,7 +755,7 @@ case 'link_fetch':
     out(['title' => $title, 'about' => mb_substr(preg_replace('/\s+/', ' ', $t['about']), 0, 600), 'price' => $price, 'image' => $img]);
 
 case 'latest':
-    $d = row("SELECT id,title,platform,price FROM deals WHERE status='live' AND sample=0 ORDER BY id DESC LIMIT 1");
+    $d = row("SELECT id,title,platform,price FROM deals WHERE status='live' AND sample=0 AND (ends=0 OR ends>" . time() . ") ORDER BY id DESC LIMIT 1");
     out($d ?: ['id' => 0]);
 
 case 'push_sub':
@@ -885,6 +918,40 @@ case 'user_block':
     q('UPDATE users SET blocked=? WHERE id=?', [$b, $id]);
     if ($b) q('DELETE FROM sessions WHERE user_id=?', [$id]);
     audit($u, ($b ? 'Blocked ' : 'Unblocked ') . $t['name']); out(['ok' => true]);
+
+case 'profile_save':
+    $u = me(); $name = str('name', 60);
+    q('UPDATE users SET name=? WHERE id=?', [$name, $u['id']]); out(['ok' => true]);
+
+case 'account_delete':
+    $u = me();
+    if ($u['role'] !== 'user') fail('Team accounts are removed by the owner from the Team screen');
+    if (strtoupper(str('confirm', 10)) !== 'DELETE') fail('Type DELETE to confirm');
+    if ((int)val("SELECT COUNT(*) FROM orders WHERE user_id=? AND status NOT IN ('paid','rejected','cancelled')", [$u['id']]) || (int)val("SELECT COUNT(*) FROM redemptions WHERE user_id=? AND status='requested'", [$u['id']]))
+        fail('You still have an order or cash-out in progress. Delete your account after it is finished.');
+    tx(function () use ($u) {
+        $id = (int)$u['id'];
+        q('DELETE FROM sessions WHERE user_id=?', [$id]); q('DELETE FROM push_subs WHERE user_id=?', [$id]); q('DELETE FROM applications WHERE user_id=?', [$id]);
+        // Finished orders stay for the owner's accounts, with the person's details removed.
+        q("UPDATE orders SET upi='', order_shot='', delivery_shot='', review_shot='' WHERE user_id=?", [$id]);
+        q("UPDATE users SET name='Deleted user', login=?, pass=?, blocked=1, bank_name='', bank_acc='', bank_ifsc='', refcode=? WHERE id=?",
+            ['deleted-' . $id . '@deleted.invalid', password_hash(bin2hex(random_bytes(16)), PASSWORD_DEFAULT), 'X' . $id . bin2hex(random_bytes(3)), $id]);
+    });
+    out(['ok' => true]);
+
+case 'leaders':
+    me();
+    $l = rows("SELECT u.name,COUNT(r.id) AS n FROM users u JOIN users r ON r.referred_by=u.id AND r.referral_paid=1 WHERE u.blocked=0 GROUP BY u.id ORDER BY n DESC,u.id LIMIT 10");
+    foreach ($l as &$x) { $p = preg_split('/\s+/', trim($x['name'])); $x['name'] = $p[0] . (isset($p[1]) ? ' ' . mb_substr($p[1], 0, 1) . '.' : ''); }
+    out(['leaders' => $l]);
+
+case 'backup':
+    owner();
+    $f = sys_get_temp_dir() . '/yatii-' . bin2hex(random_bytes(6)) . '.sqlite';
+    db()->exec("VACUUM INTO '" . str_replace("'", "''", $f) . "'");
+    $b = base64_encode((string)file_get_contents($f)); @unlink($f);
+    audit(me(), 'Downloaded a database backup');
+    out(['file' => 'yatii-backup-' . (new DateTime('now', new DateTimeZone('Asia/Kolkata')))->format('Y-m-d') . '.sqlite', 'data' => $b]);
 
 case 'report':
     owner();
