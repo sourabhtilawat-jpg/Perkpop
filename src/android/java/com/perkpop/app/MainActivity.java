@@ -1,6 +1,10 @@
 package com.perkpop.app;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.webkit.JavascriptInterface;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -13,6 +17,34 @@ import android.webkit.WebViewClient;
 public class MainActivity extends Activity {
     private WebView web;
     private ValueCallback<Uri[]> picker;
+
+    /** Bridge the Yatii page uses to switch deal alerts on or off. Only our own bundled page can reach it. */
+    public class Bridge {
+        @JavascriptInterface
+        public void setAlerts(boolean on, String url, int latest, String signedIn) {
+            SharedPreferences sp = getSharedPreferences("alerts", MODE_PRIVATE);
+            if (on && url != null && url.startsWith("https://") && signedIn != null && signedIn.length() > 0) {
+                SharedPreferences.Editor e = sp.edit().putString("url", url).putBoolean("on", true);
+                if (sp.getInt("seen", 0) < latest) e.putInt("seen", latest);
+                e.apply();
+                DealJob.schedule(MainActivity.this);
+            } else {
+                sp.edit().putBoolean("on", false).apply();
+                DealJob.cancel(MainActivity.this);
+            }
+        }
+        @JavascriptInterface
+        public void setSeen(int id) {
+            SharedPreferences sp = getSharedPreferences("alerts", MODE_PRIVATE);
+            if (sp.getInt("seen", 0) < id) sp.edit().putInt("seen", id).apply();
+        }
+        @JavascriptInterface
+        public void askPermission() {
+            runOnUiThread(new Runnable() { public void run() {
+                if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7);
+            }});
+        }
+    }
 
     @Override
     protected void onCreate(Bundle state) {
@@ -53,6 +85,7 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
+        web.addJavascriptInterface(new Bridge(), "YatiiApp");
         setContentView(web);
         web.loadUrl("file:///android_asset/index.html");
     }

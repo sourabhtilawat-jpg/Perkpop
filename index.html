@@ -77,6 +77,8 @@ input[type=color]{height:52px;padding:6px!important}
 .art{position:relative;overflow:hidden}.art img{position:absolute;inset:0}.art.big img{object-fit:contain;background:#fff}
 
 .legalfoot{text-align:center;font-size:12px;color:#8a84a3;padding:18px 16px 96px;line-height:1.5}.login .legalfoot{padding-bottom:24px}
+
+.dpop{position:fixed;inset:0;background:rgba(20,10,50,.55);display:flex;align-items:center;justify-content:center;z-index:99;padding:20px}.dcard{background:#fff;border-radius:20px;padding:20px;max-width:360px;width:100%;display:grid;gap:10px}.dcard small{color:#5b2ee5;font-weight:700;text-transform:uppercase;letter-spacing:.06em}
 </style></head><body><div id="wrap"><main id="app"></main></div><nav id="nav" hidden></nav><div id="toast" role="status"></div>
 <script>
 const SERVER='https://yatii.mightyfit.in/';
@@ -118,7 +120,63 @@ async function run(fn){if(busy)return;busy=true;document.body.classList.add('bus
 async function loadFeed(){try{feed=await api('feed');applyCfg();offline=false}catch(e){offline=true}}
 async function loadMine(){if(token)mine=await api('mine',{})}
 async function loadAdmin(){adm=await api('admin',{})}
-async function refresh(){await loadFeed();try{await loadMine()}catch(e){toast(e.message)}if(!(authTab&&!token&&authTab!=='otp'))render();remind()}
+// ---- Deal alerts ----
+let dealSeen=+(store.get('pp_dseen')||0),alertsOn=store.get('pp_alerts')!=='0';
+function b64b(s){s=s.replace(/-/g,'+').replace(/_/g,'/');const r=atob(s+'='.repeat((4-s.length%4)%4));return Uint8Array.from(r,c=>c.charCodeAt(0))}
+function newestId(){return Math.max(0,...(feed.deals||[]).filter(d=>!+d.sample).map(d=>+d.id))}
+async function alertsSetup(){
+  if(!token)return;
+  try{
+    if(!alertsOn){if(APK&&window.YatiiApp)YatiiApp.setAlerts(false,'',0,'');return}
+    if(APK){if(window.YatiiApp)YatiiApp.setAlerts(true,SERVER+'api.php?a=latest',newestId(),token?'1':'');return}
+    if(!('serviceWorker' in navigator)||!('PushManager' in window)||!feed.vapid)return;
+    if(Notification.permission==='denied')return;
+    if(Notification.permission==='default'){if(store.get('pp_ask')===today()||$('#apop'))return;store.set('pp_ask',today());const x=document.createElement('div');x.id='apop';x.className='dpop';x.innerHTML='<div class="dcard"><b>Get new deals on your phone</b><p>Allow alerts and Yatii will tell you the moment a new deal is posted.</p><button class="btn" id="ayes">Turn on deal alerts</button><button class="link" id="ano">Not now</button></div>';document.body.appendChild(x);$('#ano').onclick=()=>x.remove();$('#ayes').onclick=()=>{x.remove();enableAlerts()};return}
+    const reg=await navigator.serviceWorker.ready;
+    let sub=await reg.pushManager.getSubscription();
+    if(!sub)sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64b(feed.vapid)});
+    await api('push_sub',{endpoint:sub.endpoint});
+  }catch(e){}
+}
+function enableAlerts(){
+  run(async()=>{
+    alertsOn=true;store.set('pp_alerts','1');
+    if(APK){if(window.YatiiApp&&YatiiApp.askPermission)YatiiApp.askPermission();await alertsSetup();render();toast('Deal alerts are on');return}
+    if(!('Notification' in window)){toast('This browser cannot show alerts');return}
+    const p=await Notification.requestPermission();
+    if(p!=='granted'){toast('Alerts are blocked. Allow notifications for this site in your browser.');return}
+    await alertsSetup();render();toast('Deal alerts are on')
+  })
+}
+function disableAlerts(){
+  run(async()=>{
+    alertsOn=false;store.set('pp_alerts','0');
+    try{await api('push_unsub',{})}catch(e){}
+    try{if(!APK){const r=await navigator.serviceWorker.ready;const s=await r.pushManager.getSubscription();if(s)await s.unsubscribe()}}catch(e){}
+    await alertsSetup();render();toast('Deal alerts are off')
+  })
+}
+function alertsOk(){return APK?!!window.YatiiApp:('Notification' in window&&'PushManager' in window)}
+function alertsState(){return alertsOn&&(APK||(typeof Notification!=='undefined'&&Notification.permission==='granted'))}
+function dealPop(d){
+  if($('#dpop'))return;
+  const x=document.createElement('div');x.id='dpop';x.className='dpop';
+  x.innerHTML=`<div class="dcard"><small>New deal</small><b>${esc(d.title)}</b><p>${esc(d.platform||'')} · ₹${esc(d.price)}</p><button class="btn" id="dgo">View deal</button><button class="link" id="dno">Close</button></div>`;
+  document.body.appendChild(x);$('#dno').onclick=()=>x.remove();$('#dgo').onclick=()=>{x.remove();go('deal',+d.id)};
+}
+async function checkNew(){
+  if(!token||!alertsOn||document.hidden)return;
+  try{
+    const d=await api('latest');
+    if(!d.id)return;
+    if(!dealSeen){dealSeen=+d.id;store.set('pp_dseen',String(dealSeen));return}
+    if(+d.id>dealSeen){dealSeen=+d.id;store.set('pp_dseen',String(dealSeen));await loadFeed();if(V.name==='home')render();dealPop(d);if(APK&&window.YatiiApp)YatiiApp.setSeen(+d.id)}
+  }catch(e){}
+}
+setInterval(checkNew,60000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkNew()});
+
+async function refresh(){await loadFeed();try{await loadMine()}catch(e){toast(e.message)}if(!(authTab&&!token&&authTab!=='otp'))render();remind();alertsSetup();if(token&&!dealSeen){dealSeen=newestId();store.set('pp_dseen',String(dealSeen))}}
 
 function go(name,arg){hist.push(V);V={name,arg};imgs={};render();scrollTo(0,0);load(name)}
 async function load(name){try{if(['admin','manage','team','form','adform'].includes(name)){await loadAdmin();if(V.name===name&&name!=='form'&&name!=='adform')render()}else if(['orders','wallet','collabs'].includes(name)){await loadMine();if(V.name===name)render()}}catch(e){toast(e.message)}}
@@ -184,7 +242,7 @@ wallet(){if(!token)return loginBox('Wallet');if(!mine)return loading('Wallet');c
 <div class="box refer"><b>Refer and earn ${C.referral} coins each</b><p>Your code is <b>${esc(u.refcode)}</b>. Both get coins when your friend's first order is verified.</p></div><button class="btn ghost" onclick="go('orders')">My orders</button>
 ${mine.redemptions.map(r=>`<div class="line"><span>${r.coins} coins to ${esc(r.upi)}<small>${esc(r.status)}${r.utr?' · '+esc(r.utr):''}</small></span></div>`).join('')}${sec('History')}${mine.ledger.map(l=>`<div class="line"><span>${esc(l.why)}</span><b class="${l.n>0?'up':'down'}">${l.n>0?'+':''}${l.n}</b></div>`).join('')||empty('No coins yet.')}</div>`},
 collabs(){const ap=mine?Object.fromEntries(mine.applications.map(a=>[a.campaign_id,a.status])):{};return head('Creator collabs',false)+`<div class="pad"><p>Paid and gifted posts must be clearly labelled #ad.</p>${feed.campaigns.length?field('Your Instagram or YouTube handle','handle',`value="${esc(store.get('pp_handle')||'')}"`):''}${feed.campaigns.map(c=>`<div class="box collab"><div><b>${esc(c.brand)}</b><p>${esc(c.title)} · ${esc(c.pay)}</p></div><button class="btn small ${ap[c.id]?'ghost':''}" onclick="applyC(${+c.id})">${ap[c.id]?esc(ap[c.id]):'Apply'}</button></div>`).join('')||empty('No campaigns right now.')}</div>`},
-profile(){if(!token)return loginBox('Profile');if(!mine)return loading('Profile');const u=mine.user;return head('Profile',false)+`<div class="pad"><div class="box"><b>${esc(u.name)}</b><p>${esc(u.login)}</p></div><button class="btn ghost" onclick="go('orders')">My orders</button><button class="btn ghost" onclick="go('payout')">Payout details${u.pay_method==='bank'?' (bank •• '+esc(u.bank_last4)+')':' (UPI)'}</button><button class="btn ghost" onclick="go('saved')">Saved deals</button><button class="btn ghost" onclick="go('advertise')">Advertise with us</button><button class="btn ghost" onclick="go('legal')">Privacy, terms and owner</button>${supportLink()}${u.role!=='user'?`<button class="btn" onclick="go('admin')">Admin panel</button>`:''}<button class="btn ghost" onclick="logout()">Log out</button></div>`},
+profile(){if(!token)return loginBox('Profile');if(!mine)return loading('Profile');const u=mine.user;return head('Profile',false)+`<div class="pad"><div class="box"><b>${esc(u.name)}</b><p>${esc(u.login)}</p></div><button class="btn ghost" onclick="go('orders')">My orders</button><button class="btn ghost" onclick="go('payout')">Payout details${u.pay_method==='bank'?' (bank •• '+esc(u.bank_last4)+')':' (UPI)'}</button><button class="btn ghost" onclick="go('saved')">Saved deals</button>${alertsOk()?`<button class="btn ghost" onclick="${alertsState()?'disableAlerts()':'enableAlerts()'}">New deal alerts: ${alertsState()?'On (tap to turn off)':'Off (tap to turn on)'}</button>`:''}<button class="btn ghost" onclick="go('advertise')">Advertise with us</button><button class="btn ghost" onclick="go('legal')">Privacy, terms and owner</button>${supportLink()}${u.role!=='user'?`<button class="btn" onclick="go('admin')">Admin panel</button>`:''}<button class="btn ghost" onclick="logout()">Log out</button></div>`},
 legal(){return head('Privacy and terms')+`<div class="pad"><div class="box"><b>Legal owner</b><p>${esc(C.name)} is owned and operated by ${esc(C.legal_name||'Fitnext Wellness LLP')}.</p></div>${C.privacy?`<div class="box"><b>Privacy policy</b><p class="about">${esc(C.privacy)}</p></div>`:''}${C.terms?`<div class="box"><b>Terms</b><p class="about">${esc(C.terms)}</p></div>`:''}</div>`},
 saved(){return head('Saved deals')+grid(feed.deals.filter(d=>saved.includes(d.id)))},
 advertise(){return head('Advertise with us')+`<div class="pad"><p>Send a banner request. Our team reviews it and contacts you.</p>${field('Brand name','ab','maxlength="40"')}${field('Banner message','at','maxlength="80"')}${field('Website link (optional)','au','type="url" placeholder="https://"')}${field('Your email or phone','ac','maxlength="100"')}<label>Category<select id="acat">${options(CATS.map(c=>c[0]))}</select></label><button class="btn" onclick="adSend()">Send request</button></div>`},
@@ -219,7 +277,7 @@ if(F.sort==='Price: low to high')a.sort((x,y)=>x.price-y.price);if(F.sort==='Pri
 function fav(id){saved=saved.includes(id)?saved.filter(x=>x!==id):[...saved,id];store.set('pp_saved',JSON.stringify(saved));const y=scrollY;render();scrollTo(0,y)}
 function adTap(i){const a=feed.ads[i];if(a.url)open_(a.url);else go('list',Math.max(0,CATS.findIndex(c=>c[0]===a.category)))}
 function share(id){const d=deal(id),t=`${d.title} at ${rs(d.price)}: ${d.url}`;if(navigator.clipboard)navigator.clipboard.writeText(t).then(()=>toast('Copied'),()=>toast(d.url));else toast(d.url)}
-async function entered(r){token=r.token;store.set('pp_token',token);authTab='';otp={to:'',sent:false,isNew:false};await loadMine();hist=[];V={name:'home'};await loadFeed();render();remind()}
+async function entered(r){token=r.token;store.set('pp_token',token);authTab='';otp={to:'',sent:false,isNew:false};await loadMine();hist=[];V={name:'home'};await loadFeed();render();remind();alertsSetup();if(!dealSeen){dealSeen=newestId();store.set('pp_dseen',String(dealSeen))}}
 function setTab(k){if(k!==authTab)otp={to:'',sent:false,isNew:false};authTab=k;render()}
 function signIn(e){e.preventDefault();
 if(authTab==='otp'){const k='login';if(!feed.email_otp)return;

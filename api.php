@@ -51,7 +51,8 @@ function db(): PDO {
     if (!in_array('verified', array_column($p->query('PRAGMA table_info(users)')->fetchAll(), 'name'), true)) $p->exec('ALTER TABLE users ADD COLUMN verified INTEGER DEFAULT 0');
     $pay = ["payout_id TEXT DEFAULT ''", "payout_key TEXT DEFAULT ''", "payout_status TEXT DEFAULT ''", "payout_note TEXT DEFAULT ''"];
     $p->exec('CREATE TABLE IF NOT EXISTS rzp_events(id TEXT PRIMARY KEY, created INTEGER)');
-    foreach (['users' => ['blocked INTEGER DEFAULT 0', "pay_method TEXT DEFAULT 'upi'", "bank_name TEXT DEFAULT ''", "bank_acc TEXT DEFAULT ''", "bank_ifsc TEXT DEFAULT ''"], 'redemptions' => $pay, 'deals' => ["about TEXT DEFAULT ''", "emoji TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'],
+    $p->exec('CREATE TABLE IF NOT EXISTS push_subs(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, endpoint TEXT UNIQUE, created INTEGER)');
+    foreach (['users' => ['blocked INTEGER DEFAULT 0', "pay_method TEXT DEFAULT 'upi'", "bank_name TEXT DEFAULT ''", "bank_acc TEXT DEFAULT ''", "bank_ifsc TEXT DEFAULT ''"], 'redemptions' => $pay, 'deals' => ['notified INTEGER DEFAULT 1', "about TEXT DEFAULT ''", "emoji TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'],
         'ads' => ["image TEXT DEFAULT ''", 'sample INTEGER DEFAULT 0'], 'campaigns' => ['sample INTEGER DEFAULT 0'], 'orders' => array_merge(["ordered_on TEXT DEFAULT ''", "review_shot TEXT DEFAULT ''"], $pay)] as $table => $cols) {
         $have = array_column($p->query("PRAGMA table_info($table)")->fetchAll(), 'name');
         foreach ($cols as $c) if (!in_array(strtok($c, ' '), $have, true)) $p->exec("ALTER TABLE $table ADD COLUMN $c");
@@ -216,6 +217,60 @@ function rzp_apply(string $payout_id, string $status, string $utr, string $note,
         return;
     }
 }
+// ---- Deal alerts (web push) -------------------------------------------------------------
+function b64u(string $s): string { return rtrim(strtr(base64_encode($s), '+/', '-_'), '='); }
+function vapid_key() {
+    $f = data_dir() . '/vapid.pem';
+    if (!is_file($f)) {
+        $k = openssl_pkey_new(['curve_name' => 'prime256v1', 'private_key_type' => OPENSSL_KEYTYPE_EC]);
+        openssl_pkey_export($k, $pem); file_put_contents($f, $pem); @chmod($f, 0600);
+    }
+    return openssl_pkey_get_private(file_get_contents($f));
+}
+function vapid_pub(): string {
+    $d = openssl_pkey_get_details(vapid_key());
+    return b64u("\x04" . str_pad($d['ec']['x'], 32, "\0", STR_PAD_LEFT) . str_pad($d['ec']['y'], 32, "\0", STR_PAD_LEFT));
+}
+function vapid_jwt(string $aud): string {
+    $h = b64u(json_encode(['typ' => 'JWT', 'alg' => 'ES256']));
+    $host = $_SERVER['HTTP_HOST'] ?? 'yatii.mightyfit.in';
+    $p = b64u(json_encode(['aud' => $aud, 'exp' => time() + 12 * 3600, 'sub' => 'https://' . $host]));
+    openssl_sign("$h.$p", $der, vapid_key(), OPENSSL_ALGO_SHA256);
+    // DER (30 len 02 rl r 02 sl s) to the raw 64 bytes JWT wants
+    $o = 2; if (ord($der[1]) & 0x80) $o += ord($der[1]) & 0x7f;
+    $rl = ord($der[$o + 1]); $r = substr($der, $o + 2, $rl); $sl = ord($der[$o + 3 + $rl]); $sv = substr($der, $o + 4 + $rl, $sl);
+    $fix = fn($x) => str_pad(substr(ltrim($x, "\0"), -32), 32, "\0", STR_PAD_LEFT);
+    return "$h.$p." . b64u($fix($r) . $fix($sv));
+}
+function push_endpoint_ok(string $e): bool {
+    $p = parse_url($e); if (!$p || empty($p['host'])) return false;
+    if (getenv('PERKPOP_PUSH_ALLOW') && strpos($e, getenv('PERKPOP_PUSH_ALLOW')) === 0) return true;
+    return ($p['scheme'] ?? '') === 'https' && !isset($p['port']) && preg_match('/(^|\.)(googleapis\.com|mozilla\.com|push\.apple\.com|notify\.windows\.com|mozaws\.net)$/i', $p['host']);
+}
+// Tells every signed-in browser that has alerts on that a new deal exists. The browser then fetches the deal and shows it.
+function notify_deal(int $id): void {
+    if (function_exists('fastcgi_finish_request')) @fastcgi_finish_request();
+    $d = row("SELECT id FROM deals WHERE id=? AND status='live' AND sample=0 AND notified=0", [$id]); if (!$d) return;
+    if (!q('UPDATE deals SET notified=1 WHERE id=? AND notified=0', [$id])->rowCount()) return;
+    $subs = rows('SELECT s.id,s.endpoint FROM push_subs s JOIN users u ON u.id=s.user_id WHERE u.blocked=0 LIMIT 5000');
+    if (!$subs) return;
+    $pub = vapid_pub(); $mh = curl_multi_init(); $hs = []; $jwt = [];
+    foreach ($subs as $s) {
+        $p = parse_url($s['endpoint']); $aud = $p['scheme'] . '://' . $p['host'];
+        $jwt[$aud] ??= vapid_jwt($aud);
+        $c = curl_init($s['endpoint']);
+        curl_setopt_array($c, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => '', CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 10, CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_HTTPHEADER => ['Authorization: vapid t=' . $jwt[$aud] . ', k=' . $pub, 'TTL: 86400', 'Urgency: high', 'Content-Length: 0']]);
+        curl_multi_add_handle($mh, $c); $hs[(int)$s['id']] = $c;
+    }
+    do { curl_multi_exec($mh, $run); if ($run) curl_multi_select($mh, 1); } while ($run);
+    foreach ($hs as $sid => $c) {
+        $code = (int)curl_getinfo($c, CURLINFO_HTTP_CODE);
+        if ($code === 404 || $code === 410) q('DELETE FROM push_subs WHERE id=?', [$sid]);
+        curl_multi_remove_handle($mh, $c); curl_close($c);
+    }
+    curl_multi_close($mh);
+}
 function public_user(array $u): array {
     return ['id' => (int)$u['id'], 'name' => $u['name'], 'login' => $u['login'], 'role' => $u['role'],
         'perms' => $u['role'] === 'owner' ? PERMS : (json_decode($u['perms'], true) ?: []), 'refcode' => $u['refcode'], 'coins' => coins((int)$u['id']),
@@ -301,7 +356,7 @@ function issue_email_otp(string $email, bool $explain = false): void {
 
 $a = (string)($_GET['a'] ?? '');
 $ip = $_SERVER['REMOTE_ADDR'] ?? '';
-if ($a !== 'health' && $a !== 'img' && $a !== 'feed' && ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') fail('Use POST', 405);
+if ($a !== 'health' && $a !== 'img' && $a !== 'feed' && $a !== 'latest' && ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') fail('Use POST', 405);
 
 try {
 switch ($a) {
@@ -321,7 +376,7 @@ case 'img': // product photos only; order proofs are never served here
 case 'feed':
     out([
         'email_otp' => mail_ready(),
-        'cfg' => cfg(),
+        'cfg' => cfg(), 'vapid' => vapid_pub(),
         'deals' => rows("SELECT id,title,platform,category,mrp,price,url,image,refund,flash,return_days,about,emoji,sample FROM deals WHERE status='live' ORDER BY id DESC LIMIT 1000"),
         'ads' => rows("SELECT id,brand,text,url,category,image FROM ads WHERE status='live' ORDER BY id DESC LIMIT 20"),
         'campaigns' => rows('SELECT id,brand,title,pay FROM campaigns WHERE active=1 ORDER BY id DESC LIMIT 100'),
@@ -633,10 +688,13 @@ case 'deal_save':
         $old = row('SELECT * FROM deals WHERE id=?', [$id]); if (!$old) fail('Deal not found');
         q('UPDATE deals SET title=?,platform=?,category=?,mrp=?,price=?,url=?,image=?,refund=?,flash=?,return_days=?,status=?,about=?,sample=? WHERE id=?',
             [$title, $platform, $cat, $mrp, $price, $url, $img ?: $old['image'], $refund, empty($in['flash']) ? 0 : 1, $days, $status, $about, ($old['sample'] && $url === $old['url']) ? 1 : 0, $id]);
+        $did = $id;
     } else {
-        q('INSERT INTO deals(title,platform,category,mrp,price,url,image,refund,flash,return_days,status,created_by,created,about) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        q('INSERT INTO deals(title,platform,category,mrp,price,url,image,refund,flash,return_days,status,created_by,created,about,notified) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)',
             [$title, $platform, $cat, $mrp, $price, $url, $img, $refund, empty($in['flash']) ? 0 : 1, $days, $status, $u['id'], time(), $about]);
+        $did = (int)db()->lastInsertId();
     }
+    if ($status === 'live') register_shutdown_function('notify_deal', $did);
     audit($u, ($id ? 'Edited' : 'Created') . " deal: $title");
     out(['ok' => true, 'status' => $status]);
 
@@ -663,8 +721,22 @@ case 'link_fetch':
     }
     out(['title' => $title, 'about' => mb_substr(preg_replace('/\s+/', ' ', $t['about']), 0, 600), 'price' => $price, 'image' => $img]);
 
+case 'latest':
+    $d = row("SELECT id,title,platform,price FROM deals WHERE status='live' AND sample=0 ORDER BY id DESC LIMIT 1");
+    out($d ?: ['id' => 0]);
+
+case 'push_sub':
+    $u = me(); $e = str('endpoint', 600);
+    if (!push_endpoint_ok($e)) fail('This browser cannot receive alerts');
+    throttle('ps:' . $u['id'], 20);
+    q('INSERT OR REPLACE INTO push_subs(user_id,endpoint,created) VALUES(?,?,?)', [$u['id'], $e, time()]); out(['ok' => true]);
+
+case 'push_unsub':
+    $u = me(); q('DELETE FROM push_subs WHERE user_id=?', [$u['id']]); out(['ok' => true]);
+
 case 'deal_approve':
-    $u = need('publish'); q("UPDATE deals SET status='live' WHERE id=?", [num('id')]); audit($u, 'Approved deal #' . num('id')); out(['ok' => true]);
+    $u = need('publish'); q("UPDATE deals SET status='live' WHERE id=?", [num('id')]); audit($u, 'Approved deal #' . num('id'));
+    register_shutdown_function('notify_deal', num('id')); out(['ok' => true]);
 
 case 'deal_delete':
     $u = need('del'); q('DELETE FROM deals WHERE id=?', [num('id')]); audit($u, 'Deleted deal #' . num('id')); out(['ok' => true]);
